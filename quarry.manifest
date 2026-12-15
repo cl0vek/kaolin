@@ -1,0 +1,13 @@
+name:kaolin
+version:0.1.0
+description:Full-text search: an in-memory inverted index with fields, Snowball English stemming, a query language with phrases, prefixes, fuzzy terms and booleans, BM25 ranking, facets, snippets and a checksummed index file.
+license:MIT OR Apache-2.0
+category:databases
+keyword:search
+keyword:full-text
+keyword:index
+keyword:bm25
+keyword:stemmer
+keyword:snowball
+keyword:query
+keyword:highlight

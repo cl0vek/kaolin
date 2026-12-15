@@ -1,0 +1,131 @@
+// grepsearch: ranked search over the sections of Markdown files.
+//
+//   grepsearch QUERY FILE...
+//
+// Every file is split at its headings (lines starting with '#'); each
+// section becomes one document with the fields `heading` (boost 3), `text`
+// and the keyword `file`. The index lives only in memory. The output lists
+// the best sections as FILE:LINE with the heading and a highlighted
+// snippet, then how many matching sections each file has.
+use kaolin::Index
+
+fn arg(i: i32) -> bytes {
+    var a: bytes = seq_new()
+    let ok = args::get(i, &mut a)
+    return a
+}
+
+fn add_section(ix: &mut Index, file: &[u8], line: i32, heading: &[u8], text: &[u8]) {
+    var id = std::clone_bytes(file)
+    push(id, ':')
+    std::append_i64_decimal(&mut id, line as i64)
+    var d = kaolin::doc_new_bytes(&id)
+    kaolin::doc_add_bytes(&mut d, "heading", heading)
+    kaolin::doc_add_bytes(&mut d, "text", text)
+    kaolin::doc_add_bytes(&mut d, "file", file)
+    match kaolin::add(ix, &d) {
+        Ok(n) => { }
+        Err(e) => { }
+    }
+}
+
+// Splits one file into sections and adds them. Lines inside ``` fences are
+// never headings.
+fn add_file(ix: &mut Index, file: &[u8], data: &[u8]) {
+    var heading: bytes = seq_new()
+    var text: bytes = seq_new()
+    var head_line = 1
+    var line = 1
+    var start = 0
+    var fenced = false
+    for i in 0..len(data) + 1 {
+        if i < len(data) && data[i] != '\n' {
+            continue
+        }
+        let l = data[start:i]
+        if std::bytes_starts_with_str(l, "```") {
+            fenced = !fenced
+        }
+        if !fenced && len(l) > 0 && l[0] == '#' {
+            if len(heading) > 0 || len(text) > 0 {
+                add_section(ix, file, head_line, &heading, &text)
+            }
+            var h = 0
+            while h < len(l) && (l[h] == '#' || l[h] == ' ') {
+                h = h + 1
+            }
+            heading = std::clone_bytes(l[h:])
+            text = seq_new()
+            head_line = line
+        } else {
+            std::append_byte_slice(&mut text, l)
+            push(text, '\n')
+        }
+        start = i + 1
+        line = line + 1
+    }
+    if len(heading) > 0 || len(text) > 0 {
+        add_section(ix, file, head_line, &heading, &text)
+    }
+}
+
+fn main() -> i32 {
+    if args::count() < 3 {
+        print("usage: grepsearch QUERY FILE...")
+        return 2
+    }
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    let h = kaolin::add_text_field(&mut ix, "heading", 3.0, true)
+    let t = kaolin::add_text_field(&mut ix, "text", 1.0, true)
+    let f = kaolin::add_keyword_field(&mut ix, "file", false)
+    for a in 2..args::count() {
+        let path = arg(a)
+        match fs::read_all_bytes(&path) {
+            Ok(data) => { add_file(&mut ix, &path, &data) }
+            Err(e) => {
+                var m = std::bytes_from_str("cannot read ")
+                std::append_bytes(&mut m, &path)
+                print(&m)
+            }
+        }
+    }
+    let query = arg(1)
+    match kaolin::parse(&mut ix, &query) {
+        Ok(q) => {
+            let r = kaolin::search(&mut ix, &q, 0, 8)
+            var m: bytes = seq_new()
+            std::append_i64_decimal(&mut m, r.total as i64)
+            std::append_str(&mut m, " of ")
+            std::append_i64_decimal(&mut m, kaolin::doc_count(&ix) as i64)
+            std::append_str(&mut m, " sections match")
+            print(&m)
+            for i in 0..len(r.docs) {
+                let doc = r.docs[i]
+                var line = kaolin::doc_id(&ix, doc)
+                std::append_str(&mut line, "  ")
+                let hd = kaolin::stored(&ix, doc, "heading")
+                std::append_bytes(&mut line, &hd)
+                print(&line)
+                var sn = std::bytes_from_str("    ")
+                let s = kaolin::snippet(&mut ix, &q, doc, "text", 90, ">>", "<<")
+                std::append_bytes(&mut sn, &s)
+                print(&sn)
+            }
+            let fc = kaolin::facets(&ix, &r, "file", 5)
+            for i in 0..len(fc.values) {
+                var l = std::bytes_from_str("  ")
+                std::append_i64_decimal(&mut l, fc.counts[i])
+                push(l, ' ')
+                std::append_bytes(&mut l, &fc.values[i])
+                print(&l)
+            }
+            return 0
+        }
+        Err(e) => {
+            var m = std::bytes_from_str("bad query: ")
+            kaolin::append_parse_error(&mut m, e)
+            print(&m)
+            return 1
+        }
+    }
+}

@@ -1,0 +1,2961 @@
+// Tests for Kaolin. Run from the package directory:
+//
+//     cave test tests/kaolin_test.cave --dep kaolin=src
+//
+// The stemmer vectors are the sample vocabulary published with the Porter2
+// algorithm on snowballstem.org, and the Snowball 3 special cases checked
+// against the system libstemmer (Snowball 3.1.1).
+
+use std::Option
+use std::Result
+use kaolin::Index
+use kaolin::Query
+use kaolin::Results
+use kaolin::Analyzer
+use kaolin::Tokens
+use kaolin::ParseError
+use kaolin::ParseErrorKind
+use kaolin::StoreError
+use kaolin::AddError
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn b(s: &str) -> bytes {
+    return std::bytes_from_str(s)
+}
+
+fn fold(s: &str) -> bytes {
+    let x = b(s)
+    return kaolin::fold_case(&x)
+}
+
+fn strip(s: &str) -> bytes {
+    let x = b(s)
+    return kaolin::strip_accents(&x)
+}
+
+fn norm(a: &Analyzer, s: &str) -> bytes {
+    let x = b(s)
+    return kaolin::normalize(a, &x)
+}
+
+fn isstop(a: &Analyzer, s: &str) -> bool {
+    let x = b(s)
+    return kaolin::is_stopword(a, &x)
+}
+
+fn stem_s(s: &str) -> bytes {
+    let x = b(s)
+    return kaolin::stem(&x)
+}
+
+fn stem_into_s(st: &mut kaolin::Stemmer, s: &str, out: &mut bytes) {
+    let x = b(s)
+    kaolin::stem_into(st, &x, out)
+}
+
+fn crc(s: &str) -> i64 {
+    let x = b(s)
+    return kaolin::crc32(&x)
+}
+
+fn lev(s: &str, t: &str, m: i32) -> i32 {
+    let x = b(s)
+    let y = b(t)
+    return kaolin::levenshtein(&x, &y, m)
+}
+
+fn eqs(x: &[u8], s: &str) -> bool {
+    return std::bytes_eq_str(x, s)
+}
+
+// Check "word stem|word stem|..." with the stemmer.
+fn stems_ok(pairs: &str) -> bool {
+    let p = b(pairs)
+    var st = kaolin::stemmer_new()
+    var i = 0
+    let n = len(p)
+    var all = true
+    while i < n {
+        var sp = i
+        while sp < n && p[sp] != ' ' {
+            sp = sp + 1
+        }
+        var e = sp
+        while e < n && p[e] != '|' {
+            e = e + 1
+        }
+        if sp >= n {
+            return false
+        }
+        var out: bytes = seq_new()
+        kaolin::stem_into(&mut st, p[i:sp], &mut out)
+        if !std::bytes_eq(&out, p[sp + 1:e]) {
+            var msg: bytes = seq_new()
+            std::append_byte_slice(&mut msg, p[i:sp])
+            std::append_str(&mut msg, " -> ")
+            std::append_bytes(&mut msg, &out)
+            print(&msg)
+            all = false
+        }
+        i = e + 1
+    }
+    return all
+}
+
+// The terms of an analysis as "term@pos term@pos ...".
+fn render(t: &Tokens) -> bytes {
+    var out: bytes = seq_new()
+    for i in 0..kaolin::token_count(t) {
+        if i > 0 {
+            push(out, ' ')
+        }
+        let s = kaolin::token_start(t, i)
+        let e = kaolin::token_end(t, i)
+        std::append_byte_slice(&mut out, t.text[s:e])
+        push(out, '@')
+        std::append_i64_decimal(&mut out, t.pos[i] as i64)
+    }
+    return out
+}
+
+fn an(a: &mut Analyzer, text: &str) -> bytes {
+    var t = kaolin::tokens_new()
+    kaolin::analyze_str(a, text, &mut t)
+    return render(&t)
+}
+
+fn an_english(text: &str, want: &str) -> bool {
+    var a = kaolin::analyzer_english()
+    let got = an(&mut a, text)
+    if !eqs(&got, want) {
+        print(&got)
+        return false
+    }
+    return true
+}
+
+fn add_doc(ix: &mut Index, id: &str, title: &str, body: &str, tag: &str) {
+    var d = kaolin::doc_new(id)
+    kaolin::doc_add(&mut d, "title", title)
+    kaolin::doc_add(&mut d, "body", body)
+    if len(tag) > 0 {
+        kaolin::doc_add(&mut d, "tag", tag)
+    }
+    match kaolin::add(ix, &d) {
+        Ok(n) => { }
+        Err(e) => { print("add failed") }
+    }
+}
+
+fn schema(ix: &mut Index) {
+    let t = kaolin::add_text_field(ix, "title", 2.0, true)
+    let x = kaolin::add_text_field(ix, "body", 1.0, true)
+    let g = kaolin::add_keyword_field(ix, "tag", true)
+}
+
+// Six small documents used by most query tests.
+fn sample() -> Index {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    schema(&mut ix)
+    add_doc(&mut ix, "d1", "The quick brown fox", "A quick brown fox jumps over the lazy dog.", "animals")
+    add_doc(&mut ix, "d2", "Lazy dogs", "Dogs sleep all day. The brown dog is lazy.", "animals")
+    add_doc(&mut ix, "d3", "Café résumé", "Naïve searching for généralisation and connection of computers", "misc")
+    add_doc(&mut ix, "d4", "Running and runners", "She runs every morning; running keeps her fit.", "sport")
+    add_doc(&mut ix, "d5", "Search engines", "Full-text search engines rank documents with BM25. Searching is fun.", "computing")
+    add_doc(&mut ix, "d6", "Quick start", "Start the engine quickly. The quick start guide explains searching.", "computing")
+    return ix
+}
+
+fn kind_name(k: ParseErrorKind) -> str {
+    match k {
+        Empty => { return "Empty" }
+        MissingTerm => { return "MissingTerm" }
+        UnexpectedClose => { return "UnexpectedClose" }
+        MissingClose => { return "MissingClose" }
+        UnterminatedPhrase => { return "UnterminatedPhrase" }
+        UnknownField => { return "UnknownField" }
+        MisplacedOperator => { return "MisplacedOperator" }
+        BadWildcard => { return "BadWildcard" }
+        BadFuzzy => { return "BadFuzzy" }
+        TooComplex => { return "TooComplex" }
+    }
+}
+
+// The ids of every match, in document-number order, joined by commas; or
+// "ERR Kind@offset".
+fn ids(ix: &mut Index, q: &str) -> bytes {
+    var out: bytes = seq_new()
+    match kaolin::search_str(ix, q, 0, 0) {
+        Ok(r) => {
+            for i in 0..len(r.matches) {
+                if i > 0 {
+                    push(out, ',')
+                }
+                std::append_bytes(&mut out, &kaolin::doc_id(ix, r.matches[i]))
+            }
+        }
+        Err(e) => {
+            std::append_str(&mut out, "ERR ")
+            std::append_str(&mut out, &kind_name(e.kind))
+            push(out, '@')
+            std::append_i64_decimal(&mut out, e.offset as i64)
+        }
+    }
+    return out
+}
+
+// The ids of the results in rank order.
+fn ranked(ix: &mut Index, q: &str, offset: i32, limit: i32) -> bytes {
+    var out: bytes = seq_new()
+    match kaolin::search_str(ix, q, offset, limit) {
+        Ok(r) => {
+            for i in 0..len(r.docs) {
+                if i > 0 {
+                    push(out, ',')
+                }
+                std::append_bytes(&mut out, &kaolin::doc_id(ix, r.docs[i]))
+            }
+        }
+        Err(e) => { std::append_str(&mut out, "ERR") }
+    }
+    return out
+}
+
+fn check(ix: &mut Index, q: &str, want: &str) -> bool {
+    let got = ids(ix, q)
+    if !eqs(&got, want) {
+        var m: bytes = seq_new()
+        std::append_str(&mut m, q)
+        std::append_str(&mut m, " => ")
+        std::append_bytes(&mut m, &got)
+        print(&m)
+        return false
+    }
+    return true
+}
+
+fn on_sample(q: &str, want: &str) -> bool {
+    var ix = sample()
+    return check(&mut ix, q, want)
+}
+
+fn close(a: f64, b2: f64, tol: f64) -> bool {
+    return std::fabs(a - b2) <= tol
+}
+
+// The score of document `id` for a query, or -1.
+fn score_of(ix: &mut Index, q: &str, id: &str) -> f64 {
+    match kaolin::search_str(ix, q, 0, 1000) {
+        Ok(r) => {
+            for i in 0..len(r.docs) {
+                if eqs(&kaolin::doc_id(ix, r.docs[i]), id) {
+                    return r.scores[i]
+                }
+            }
+        }
+        Err(e) => { }
+    }
+    return -1.0
+}
+
+// ---------------------------------------------------------------------------
+// Case folding and accents
+// ---------------------------------------------------------------------------
+
+fn test_fold_ascii() -> bool {
+    return eqs(&fold("Hello WORLD 123 _-!"), "hello world 123 _-!")
+}
+
+fn test_fold_latin1() -> bool {
+    return eqs(&fold("ÀÉÎÕÜÇÑ ÆØÞÐ"), "àéîõüçñ æøþð")
+}
+
+fn test_fold_keeps_multiplication_sign() -> bool {
+    return eqs(&fold("×÷"), "×÷")
+}
+
+fn test_fold_latin_extended_a() -> bool {
+    return eqs(&fold("ĀĂĄĆČĎĐĒĘĚĞĢĦĪĮĲĶĹĻĽĿŁŃŇŊŌŐŒŔŘŚŞŠŢŤŦŨŪŮŰŲŴŶŸŹŻŽ"), "āăąćčďđēęěğģħīįĳķĺļľŀłńňŋōőœŕřśşšţťŧũūůűųŵŷÿźżž")
+}
+
+fn test_fold_dotted_capital_i() -> bool {
+    return eqs(&fold("İı"), "iı")
+}
+
+fn test_fold_long_s_and_micro() -> bool {
+    return eqs(&fold("ſµ"), "sμ")
+}
+
+fn test_fold_greek() -> bool {
+    return eqs(&fold("ΑΒΓΔ ΆΈΉΊΌΎΏ ΪΫ ς"), "αβγδ άέήίόύώ ϊϋ σ")
+}
+
+fn test_fold_cyrillic() -> bool {
+    return eqs(&fold("ПРИВЕТ ЁЖЏ"), "привет ёжџ")
+}
+
+fn test_fold_leaves_other_scripts() -> bool {
+    return eqs(&fold("東京 ＡＢＣ"), "東京 ＡＢＣ")
+}
+
+fn test_fold_cp_values() -> bool {
+    return kaolin::fold_cp(65) == 97 && kaolin::fold_cp(97) == 97 && kaolin::fold_cp(376) == 255 && kaolin::fold_cp(304) == 105 && kaolin::fold_cp(330) == 331 && kaolin::fold_cp(313) == 314 && kaolin::fold_cp(305) == 305
+}
+
+fn test_fold_invalid_utf8_kept() -> bool {
+    var x: bytes = seq_new()
+    push(x, 'A')
+    push(x, 255)
+    push(x, 195)
+    let f = kaolin::fold_case(&x)
+    return len(f) == 3 && f[0] == 'a' && f[1] == 255 && f[2] == 195
+}
+
+fn test_strip_accents_latin1() -> bool {
+    return eqs(&strip("àáâãäå çèéêë ìíîï ñòóôõöø ùúûü ýÿ"), "aaaaaa ceeee iiii noooooo uuuu yy")
+}
+
+fn test_strip_accents_two_letters() -> bool {
+    return eqs(&strip("ß æ þ œ ĳ Æ Þ Œ Ĳ"), "ss ae th oe ij AE TH OE IJ")
+}
+
+fn test_strip_accents_keeps_case() -> bool {
+    return eqs(&strip("Éclair ÅNGSTRÖM Łódź"), "Eclair ANGSTROM Lodz")
+}
+
+fn test_strip_accents_extended_a() -> bool {
+    return eqs(&strip("ąčďđěğħıķłńőřşšţťŧůűźżžſ"), "acddeghiklnorsstttuuzzzs")
+}
+
+fn test_strip_accents_other_untouched() -> bool {
+    return eqs(&strip("÷ × привет 東京 ok"), "÷ × привет 東京 ok")
+}
+
+fn test_strip_accents_dotted_i() -> bool {
+    return eqs(&strip("İ"), "I")
+}
+
+fn test_normalize_follows_options() -> bool {
+    var a = kaolin::analyzer_english()
+    let x = norm(&a, "Crème BRÛLÉE")
+    a.fold_accents = false
+    let y = norm(&a, "Crème BRÛLÉE")
+    a.lowercase = false
+    a.fold_accents = true
+    let z = norm(&a, "Crème BRÛLÉE")
+    return eqs(&x, "creme brulee") && eqs(&y, "crème brûlée") && eqs(&z, "Creme BRULEE")
+}
+
+// ---------------------------------------------------------------------------
+// Tokenizer and analyzer
+// ---------------------------------------------------------------------------
+
+fn test_analyze_basic() -> bool {
+    return an_english("The quick brown foxes jumped", "quick@1 brown@2 fox@3 jump@4")
+}
+
+fn test_analyze_punctuation_splits() -> bool {
+    return an_english("e-mail, foo_bar/baz.qux", "e@0 mail@1 foo@2 bar@3 baz@4 qux@5")
+}
+
+fn test_analyze_digits_kept() -> bool {
+    return an_english("Version 2024 of mp3s and x86_64", "version@0 2024@1 mp3s@3 x86@5 64@6")
+}
+
+fn test_analyze_apostrophe_splits() -> bool {
+    return an_english("don't John's", "don@0 t@1 john@2 s@3")
+}
+
+fn test_analyze_stopwords_keep_positions() -> bool {
+    return an_english("to be or not to be, that is the question", "question@9")
+}
+
+fn test_analyze_utf8_letters_are_word_chars() -> bool {
+    return an_english("Größe naïve 東京タワー привет", "gross@0 naiv@1 東京タワー@2 привет@3")
+}
+
+fn test_analyze_unicode_punctuation_separates() -> bool {
+    return an_english("one—two “three” four…five «six» seven·eight", "one@0 two@1 three@2 four@3 five@4 six@5 seven@6 eight@7")
+}
+
+fn test_analyze_nbsp_and_ideographic_space() -> bool {
+    return an_english("alpha\xc2\xa0beta\xe3\x80\x80gamma", "alpha@0 beta@1 gamma@2")
+}
+
+fn test_analyze_emoji_separates() -> bool {
+    return an_english("fire🔥water", "fire@0 water@1")
+}
+
+fn test_analyze_fullwidth_punctuation_separates() -> bool {
+    return an_english("ａｂ，ｃｄ", "ａｂ@0 ｃｄ@1")
+}
+
+fn test_analyze_invalid_utf8_separates() -> bool {
+    var a = kaolin::analyzer_english()
+    var x = b("good")
+    push(x, 255)
+    std::append_str(&mut x, "bad")
+    push(x, 195)
+    std::append_str(&mut x, "end")
+    var t = kaolin::tokens_new()
+    kaolin::analyze(&mut a, &x, &mut t)
+    return eqs(&render(&t), "good@0 bad@1 end@2")
+}
+
+fn test_analyze_offsets() -> bool {
+    var a = kaolin::analyzer_english()
+    var t = kaolin::tokens_new()
+    kaolin::analyze_str(&mut a, "  Café, the RUNNING!", &mut t)
+    return kaolin::token_count(&t) == 2 && t.src_start[0] == 2 && t.src_end[0] == 7 && t.src_start[1] == 13 && t.src_end[1] == 20 && kaolin::token_eq_str(&t, 0, "cafe") && kaolin::token_eq_str(&t, 1, "run")
+}
+
+fn test_analyze_words_count() -> bool {
+    var a = kaolin::analyzer_english()
+    var t = kaolin::tokens_new()
+    kaolin::analyze_str(&mut a, "the cat sat on the mat", &mut t)
+    return t.words == 3 && kaolin::token_count(&t) == 3
+}
+
+fn test_analyze_clears_output() -> bool {
+    var a = kaolin::analyzer_english()
+    var t = kaolin::tokens_new()
+    kaolin::analyze_str(&mut a, "first words here", &mut t)
+    kaolin::analyze_str(&mut a, "second", &mut t)
+    return eqs(&render(&t), "second@0") && t.words == 1
+}
+
+fn test_analyze_empty() -> bool {
+    var a = kaolin::analyzer_english()
+    var t = kaolin::tokens_new()
+    kaolin::analyze_str(&mut a, "", &mut t)
+    let e1 = kaolin::token_count(&t) == 0
+    kaolin::analyze_str(&mut a, " ,.;!? ", &mut t)
+    return e1 && kaolin::token_count(&t) == 0
+}
+
+fn test_analyze_long_word_skipped() -> bool {
+    var long: bytes = seq_new()
+    for i in 0..65 {
+        push(long, 'x')
+    }
+    var text = b("short ")
+    std::append_bytes(&mut text, &long)
+    std::append_str(&mut text, " after")
+    var a = kaolin::analyzer_english()
+    var t = kaolin::tokens_new()
+    kaolin::analyze(&mut a, &text, &mut t)
+    return eqs(&render(&t), "short@0 after@2")
+}
+
+fn test_analyze_64_byte_word_kept() -> bool {
+    var w: bytes = seq_new()
+    for i in 0..64 {
+        push(w, 'q')
+    }
+    var a = kaolin::analyzer_simple()
+    var t = kaolin::tokens_new()
+    kaolin::analyze(&mut a, &w, &mut t)
+    return kaolin::token_count(&t) == 1 && kaolin::token_end(&t, 0) == 64
+}
+
+fn test_analyze_min_token_bytes() -> bool {
+    var a = kaolin::analyzer_simple()
+    a.min_token_bytes = 3
+    return eqs(&an(&mut a, "a bb ccc dddd"), "ccc@2 dddd@3")
+}
+
+fn test_analyze_no_lowercase() -> bool {
+    var a = kaolin::analyzer_simple()
+    a.lowercase = false
+    return eqs(&an(&mut a, "Hello WORLD"), "Hello@0 WORLD@1")
+}
+
+fn test_analyze_no_accent_folding() -> bool {
+    var a = kaolin::analyzer_simple()
+    a.fold_accents = false
+    return eqs(&an(&mut a, "Crème Brûlée"), "crème@0 brûlée@1")
+}
+
+fn test_analyze_no_stemming() -> bool {
+    var a = kaolin::analyzer_english()
+    a.stem = false
+    return eqs(&an(&mut a, "running dogs"), "running@0 dogs@1")
+}
+
+fn test_analyzer_simple_keeps_stopwords() -> bool {
+    var a = kaolin::analyzer_simple()
+    return eqs(&an(&mut a, "The Running"), "the@0 running@1")
+}
+
+fn test_set_stopwords_replaces() -> bool {
+    var a = kaolin::analyzer_english()
+    kaolin::set_stopwords(&mut a, "  quick\tFOX\n ")
+    return eqs(&an(&mut a, "the quick brown fox"), "the@0 brown@2") && isstop(&a, "Fox") && !isstop(&a, "the")
+}
+
+fn test_set_stopwords_empty() -> bool {
+    var a = kaolin::analyzer_english()
+    kaolin::set_stopwords(&mut a, "")
+    return eqs(&an(&mut a, "the end"), "the@0 end@1")
+}
+
+fn test_stopwords_folded() -> bool {
+    var a = kaolin::analyzer_english()
+    kaolin::set_stopwords(&mut a, "Éte")
+    return isstop(&a, "ete") && isstop(&a, "ÉTÉ") && !isstop(&a, "étés")
+}
+
+fn test_english_stopword_list() -> bool {
+    var a = kaolin::analyzer_english()
+    let sw = b(&kaolin::english_stopwords())
+    var n = 1
+    for c in &sw {
+        if *c == ' ' {
+            n = n + 1
+        }
+    }
+    return n == 33 && isstop(&a, "THE") && isstop(&a, "with") && !isstop(&a, "all")
+}
+
+fn test_ngrams() -> bool {
+    var a = kaolin::analyzer_simple()
+    a.ngram_min = 2
+    a.ngram_max = 4
+    return eqs(&an(&mut a, "search me"), "search@0 se@0 sea@0 sear@0 me@1")
+}
+
+fn test_ngrams_shorter_than_word_only() -> bool {
+    var a = kaolin::analyzer_simple()
+    a.ngram_min = 1
+    a.ngram_max = 10
+    return eqs(&an(&mut a, "abc"), "abc@0 a@0 ab@0")
+}
+
+fn test_ngrams_count_code_points() -> bool {
+    var a = kaolin::analyzer_simple()
+    a.fold_accents = false
+    a.ngram_min = 2
+    a.ngram_max = 2
+    return eqs(&an(&mut a, "été"), "été@0 ét@0")
+}
+
+fn test_ngrams_skip_duplicate_of_stem() -> bool {
+    var a = kaolin::analyzer_english()
+    a.ngram_min = 3
+    a.ngram_max = 5
+    return eqs(&an(&mut a, "runs"), "run@0")
+}
+
+fn test_ngrams_not_counted_as_words() -> bool {
+    var a = kaolin::analyzer_simple()
+    a.ngram_min = 1
+    a.ngram_max = 3
+    var t = kaolin::tokens_new()
+    kaolin::analyze_str(&mut a, "hello world", &mut t)
+    return t.words == 2 && kaolin::token_count(&t) == 8
+}
+
+fn test_token_accessors_bad_index() -> bool {
+    var a = kaolin::analyzer_english()
+    var t = kaolin::tokens_new()
+    kaolin::analyze_str(&mut a, "word", &mut t)
+    let tb = kaolin::token_bytes(&t, 3)
+    return kaolin::token_start(&t, 5) == 0 && kaolin::token_end(&t, -1) == 0 && len(tb) == 0 && !kaolin::token_eq_str(&t, 9, "word") && eqs(&kaolin::token_bytes(&t, 0), "word")
+}
+
+fn test_tokens_clear() -> bool {
+    var a = kaolin::analyzer_english()
+    var t = kaolin::tokens_new()
+    kaolin::analyze_str(&mut a, "some words", &mut t)
+    kaolin::tokens_clear(&mut t)
+    return kaolin::token_count(&t) == 0 && len(t.text) == 0 && t.words == 0
+}
+
+fn test_stem_cache_consistent() -> bool {
+    var a = kaolin::analyzer_english()
+    let x = an(&mut a, "generalization generalization generalizations")
+    return eqs(&x, "general@0 general@1 general@2")
+}
+
+fn test_stem_cache_resets_when_full() -> bool {
+    var a = kaolin::analyzer_english()
+    var text: bytes = seq_new()
+    for i in 0..100005 {
+        std::append_str(&mut text, "w")
+        std::append_i64_decimal(&mut text, i as i64)
+        push(text, ' ')
+    }
+    std::append_str(&mut text, "running")
+    var t = kaolin::tokens_new()
+    kaolin::analyze(&mut a, &text, &mut t)
+    let last = kaolin::token_count(&t) - 1
+    return kaolin::token_eq_str(&t, last, "run") && std::map_len(&a.cache) < 100000
+}
+
+// ---------------------------------------------------------------------------
+// Stemmer
+// ---------------------------------------------------------------------------
+
+fn test_stem_published_consign() -> bool {
+    return stems_ok("consign consign|consigned consign|consigning consign|consignment consign|consist consist|consisted consist|consistency consist|consistent consist|consistently consist|consisting consist|consists consist|consolation consol|consolations consol|consolatory consolatori|console consol|consoled consol|consoles consol|consolidate consolid|consolidated consolid|consolidating consolid")
+}
+
+fn test_stem_published_consol() -> bool {
+    return stems_ok("consoling consol|consolingly consol|consols consol|consonant conson|consort consort|consorted consort|consorting consort|conspicuous conspicu|conspicuously conspicu|conspiracy conspiraci|conspirator conspir|conspirators conspir|conspire conspir|conspired conspir|conspiring conspir|constable constabl|constables constabl|constance constanc|constancy constanc|constant constant")
+}
+
+fn test_stem_published_knack() -> bool {
+    return stems_ok("knack knack|knackeries knackeri|knacks knack|knag knag|knave knave|knaves knave|knavish knavish|kneaded knead|kneading knead|knee knee|kneel kneel|kneeled kneel|kneeling kneel|kneels kneel|knees knee|knell knell|knelt knelt|knew knew|knick knick|knif knif")
+}
+
+fn test_stem_published_knife() -> bool {
+    return stems_ok("knife knife|knight knight|knightly knight|knights knight|knit knit|knits knit|knitted knit|knitting knit|knives knive|knob knob|knobs knob|knock knock|knocked knock|knocker knocker|knockers knocker|knocking knock|knocks knock|knopp knopp|knot knot|knots knot")
+}
+
+fn test_stem_exceptions() -> bool {
+    return stems_ok("skis ski|skies sky|sky sky|idly idl|gently gentl|ugly ugli|early earli|only onli|singly singl|news news|howe howe|atlas atlas|cosmos cosmos|bias bias|andes andes")
+}
+
+fn test_stem_short_words_unchanged() -> bool {
+    return stems_ok("a a|ab ab|y y|yy yy|is is|as as")
+}
+
+fn test_stem_dying_class() -> bool {
+    return stems_ok("dying die|lying lie|tying tie|vying vie|eying eye|flying fli")
+}
+
+fn test_stem_ing_exceptions() -> bool {
+    return stems_ok("inning inning|outing outing|canning canning|herring herring|earring earring|evening evening|routing rout")
+}
+
+fn test_stem_eed() -> bool {
+    return stems_ok("proceed proceed|exceed exceed|succeed succeed|proceeded proceed|exceeded exceed|succeeding succeed|agreed agre|feed feed")
+}
+
+fn test_stem_undoubling() -> bool {
+    return stems_ok("add add|egg egg|off off|adding add|added add|hopping hop|hoped hope|hopeful hope|falling fall|tanned tan|fizzed fizz")
+}
+
+fn test_stem_region_prefixes() -> bool {
+    return stems_ok("generate generat|general general|generic generic|generous generous|generously generous|generations generat|communication communic|communism communism|community communiti|arsenic arsenic|arsenal arsenal")
+}
+
+fn test_stem_snowball3_conflations() -> bool {
+    return stems_ok("past past|paste paste|pasted paste|pasting paste|universe univers|universal universal|university universiti|lateral lateral|later later|emerge emerg|emergency emergenc|organ organ|organic organic|organize organiz")
+}
+
+fn test_stem_inter_words() -> bool {
+    return stems_ok("intern intern|internal internal|international internat|internment internment|interfere interfer|interferes interfer|interference interfer|interfered interfer|interfering interfer|interval interval")
+}
+
+fn test_stem_ogist() -> bool {
+    return stems_ok("geologist geolog|geology geolog|ecology ecolog")
+}
+
+fn test_stem_apostrophes() -> bool {
+    return stems_ok("'s 's|'tis tis|boys' boy|john's john")
+}
+
+fn test_stem_step1a() -> bool {
+    return stems_ok("caresses caress|ponies poni|ties tie|cries cri|cats cat|gas gas|gaps gap|kiwis kiwi|us us|crisis crisi")
+}
+
+fn test_stem_y_handling() -> bool {
+    return stems_ok("says say|yelling yell|played play|enjoying enjoy|cry cri|by by|yes yes|happy happi|sky sky")
+}
+
+fn test_stem_steps_2_to_5() -> bool {
+    return stems_ok("relational relat|conditional condit|rational ration|valenci valenc|digitizer digit|operator oper|feudalism feudal|decisiveness decis|hopefulness hope|callousness callous|formaliti formal|sensitiviti sensit|sensibiliti sensibl")
+}
+
+fn test_stem_steps_3_to_5() -> bool {
+    return stems_ok("triplicate triplic|formative format|formalize formal|electriciti electr|electrical electr|goodness good|revival reviv|allowance allow|inference infer|airliner airlin|adjustable adjust|defensible defens|replacement replac|adjustment adjust|dependent depend|adoption adopt|activate activ|effective effect|controll control|roll roll")
+}
+
+fn test_stem_running_family() -> bool {
+    return stems_ok("running run|runs run|ran ran|runner runner|luxuriously luxuri|ownership ownership")
+}
+
+fn test_stem_non_ascii() -> bool {
+    return stems_ok("naïve naïv|café café|résumé résumé|élève élève|über über|größe größe|mädchenhaft mädchenhaft|東京 東京")
+}
+
+fn test_stem_invalid_utf8_unchanged() -> bool {
+    var w = b("runs")
+    push(w, 255)
+    let s = kaolin::stem(&w)
+    return std::bytes_eq(&s, &w)
+}
+
+fn test_stem_function_matches_stem_into() -> bool {
+    var st = kaolin::stemmer_new()
+    var out = b("x:")
+    stem_into_s(&mut st, "connections", &mut out)
+    return eqs(&out, "x:connect") && eqs(&stem_s("connections"), "connect")
+}
+
+fn test_stem_empty() -> bool {
+    let e = stem_s("")
+    return len(e) == 0
+}
+
+fn test_stemmer_reuse() -> bool {
+    var st = kaolin::stemmer_new()
+    var a: bytes = seq_new()
+    stem_into_s(&mut st, "yelling", &mut a)
+    var c: bytes = seq_new()
+    stem_into_s(&mut st, "ab", &mut c)
+    var d: bytes = seq_new()
+    stem_into_s(&mut st, "saying", &mut d)
+    return eqs(&a, "yell") && eqs(&c, "ab") && eqs(&d, "say")
+}
+
+// ---------------------------------------------------------------------------
+// Numbers
+// ---------------------------------------------------------------------------
+
+fn test_ln_known_values() -> bool {
+    return close(kaolin::ln(1.0), 0.0, 0.0) && close(kaolin::ln(2.0), 0.6931471805599453, 2.0e-16) && close(kaolin::ln(10.0), 2.302585092994046, 5.0e-16) && close(kaolin::ln(2.718281828459045), 1.0, 3.0e-16)
+}
+
+fn test_ln_small_and_large() -> bool {
+    return close(kaolin::ln(1.0e-300), -690.7755278982137, 1.0e-12) && close(kaolin::ln(1.0e300), 690.7755278982137, 1.0e-12) && close(kaolin::ln(0.5), -0.6931471805599453, 2.0e-16)
+}
+
+fn test_ln_subnormal_and_max() -> bool {
+    return close(kaolin::ln(5.0e-324), -744.4400719213812, 1.0e-12) && close(kaolin::ln(1.7976931348623157e308), 709.782712893384, 1.0e-12)
+}
+
+fn test_ln_special_values() -> bool {
+    let z = kaolin::ln(0.0)
+    let neg = kaolin::ln(-1.0)
+    let inf = kaolin::ln(1.0 / 0.0)
+    let nan = kaolin::ln(0.0 / 0.0)
+    return z < -1.0e308 && neg != neg && inf > 1.0e308 && nan != nan
+}
+
+fn test_ln_inverse_of_products() -> bool {
+    var x = 1.0
+    var ok = true
+    for i in 0..60 {
+        x = x * 1.7
+        let want = (i as f64 + 1.0) * 0.5306282510621704
+        if !close(kaolin::ln(x), want, 1.0e-12) {
+            ok = false
+        }
+    }
+    return ok
+}
+
+fn test_ln_relative_accuracy() -> bool {
+    // ln(1 + h) ~ h - h^2/2 + h^3/3 for tiny h.
+    let h = (1.0 + 1.0e-10) - 1.0
+    let want = h - h * h / 2.0 + h * h * h / 3.0
+    return close(kaolin::ln(1.0 + h), want, 1.0e-22)
+}
+
+fn test_bm25_idf() -> bool {
+    return close(kaolin::bm25_idf(3, 2), kaolin::ln(1.6), 0.0) && close(kaolin::bm25_idf(1000, 1), 6.503289671207057, 1.0e-12) && kaolin::bm25_idf(10, 10) > 0.0
+}
+
+fn test_bm25_term_formula() -> bool {
+    let s = kaolin::bm25_term(2.0, 3.0, 10.0, 5.0, 1.2, 0.75)
+    let want = 2.0 * (3.0 * 2.2 / (3.0 + 1.2 * (1.0 - 0.75 + 0.75 * 10.0 / 5.0)))
+    return s == want
+}
+
+fn test_bm25_term_zero_avgdl() -> bool {
+    let s = kaolin::bm25_term(1.0, 1.0, 0.0, 0.0, 1.2, 0.75)
+    return s == s && s > 0.0
+}
+
+fn test_crc32_vectors() -> bool {
+    return crc("") == 0 && crc("123456789") == 3421780262 && crc("The quick brown fox jumps over the lazy dog") == 1095738169 && crc("a") == 3904355907
+}
+
+fn test_crc32_high_bytes() -> bool {
+    var x: bytes = seq_new()
+    for i in 0..256 {
+        push(x, i as u8)
+    }
+    return kaolin::crc32(&x) == 688229491
+}
+
+fn test_levenshtein_basic() -> bool {
+    return lev("kitten", "sitting", 5) == 3 && lev("flaw", "lawn", 5) == 2 && lev("", "abc", 5) == 3 && lev("same", "same", 0) == 0
+}
+
+fn test_levenshtein_bounded() -> bool {
+    return lev("kitten", "sitting", 2) == 3 && lev("abcdef", "a", 1) == 2 && lev("ab", "ba", 1) == 2 && lev("x", "y", -4) == 1
+}
+
+fn test_levenshtein_code_points() -> bool {
+    return lev("café", "cafe", 3) == 1 && lev("東京", "京都", 3) == 2
+}
+
+// ---------------------------------------------------------------------------
+// Fields and documents
+// ---------------------------------------------------------------------------
+
+fn test_fields_numbered_in_order() -> bool {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    let a = kaolin::add_text_field(&mut ix, "title", 2.0, true)
+    let c = kaolin::add_keyword_field(&mut ix, "tag", false)
+    let d = kaolin::add_text_field(&mut ix, "body_2.x-y", 1.0, false)
+    return a == 0 && c == 1 && d == 2 && kaolin::field_index_str(&ix, "tag") == 1 && kaolin::field_index_str(&ix, "nope") == -1
+}
+
+fn test_field_duplicate_refused() -> bool {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    let a = kaolin::add_text_field(&mut ix, "title", 1.0, true)
+    let c = kaolin::add_keyword_field(&mut ix, "title", true)
+    return a == 0 && c == -1
+}
+
+fn test_field_bad_names_refused() -> bool {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    return kaolin::add_text_field(&mut ix, "", 1.0, true) == -1 && kaolin::add_text_field(&mut ix, "a b", 1.0, true) == -1 && kaolin::add_text_field(&mut ix, "a:b", 1.0, true) == -1 && kaolin::add_text_field(&mut ix, "9lives", 1.0, true) == -1 && kaolin::add_text_field(&mut ix, "-x", 1.0, true) == -1 && kaolin::add_text_field(&mut ix, "AND", 1.0, true) == -1 && kaolin::add_text_field(&mut ix, "épée", 1.0, true) == -1
+}
+
+fn test_field_name_length_limit() -> bool {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    var n64: bytes = seq_new()
+    for i in 0..64 {
+        push(n64, 'f')
+    }
+    let s64 = to_str(n64)
+    var n65 = b(&s64)
+    push(n65, 'f')
+    let s65 = to_str(n65)
+    return kaolin::add_text_field(&mut ix, &s64, 1.0, true) == 0 && kaolin::add_text_field(&mut ix, &s65, 1.0, true) == -1
+}
+
+fn test_field_bad_boost_refused() -> bool {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    return kaolin::add_text_field(&mut ix, "a", -1.0, true) == -1 && kaolin::add_text_field(&mut ix, "b", 0.0 / 0.0, true) == -1 && kaolin::add_text_field(&mut ix, "c", 1.0 / 0.0, true) == -1 && kaolin::add_text_field(&mut ix, "d", 0.0, true) == 0
+}
+
+fn test_field_after_documents_refused() -> bool {
+    var ix = sample()
+    return kaolin::add_text_field(&mut ix, "late", 1.0, true) == -1
+}
+
+fn test_field_limit_250() -> bool {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    var ok = true
+    for i in 0..250 {
+        var nm = b("f")
+        std::append_i64_decimal(&mut nm, i as i64)
+        let s = to_str(nm)
+        if kaolin::add_text_field(&mut ix, &s, 1.0, false) != i {
+            ok = false
+        }
+    }
+    return ok && kaolin::add_text_field(&mut ix, "extra", 1.0, false) == -1
+}
+
+fn test_add_returns_numbers() -> bool {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    schema(&mut ix)
+    var d1 = kaolin::doc_new("a")
+    kaolin::doc_add(&mut d1, "body", "hello")
+    var d2 = kaolin::doc_new("b")
+    kaolin::doc_add(&mut d2, "body", "world")
+    var n1 = -1
+    var n2 = -1
+    match kaolin::add(&mut ix, &d1) {
+        Ok(n) => { n1 = n }
+        Err(e) => { }
+    }
+    match kaolin::add(&mut ix, &d2) {
+        Ok(n) => { n2 = n }
+        Err(e) => { }
+    }
+    return n1 == 0 && n2 == 1 && kaolin::doc_count(&ix) == 2
+}
+
+fn test_add_empty_id_refused() -> bool {
+    var ix = sample()
+    var d = kaolin::doc_new("")
+    kaolin::doc_add(&mut d, "body", "x")
+    match kaolin::add(&mut ix, &d) {
+        Ok(n) => { return false }
+        Err(e) => {
+            match e {
+                EmptyId => { return kaolin::doc_count(&ix) == 6 }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+fn test_add_unknown_field_refused_and_nothing_changed() -> bool {
+    var ix = sample()
+    let before = kaolin::stats(&ix)
+    var d = kaolin::doc_new("d1")
+    kaolin::doc_add(&mut d, "body", "replacement text")
+    kaolin::doc_add(&mut d, "nofield", "x")
+    match kaolin::add(&mut ix, &d) {
+        Ok(n) => { return false }
+        Err(e) => {
+            match e {
+                UnknownField => {
+                    let after = kaolin::stats(&ix)
+                    return after.docs == before.docs && after.deleted == 0 && after.terms == before.terms && kaolin::doc_number_str(&ix, "d1") == 0
+                }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+fn test_add_id_too_long() -> bool {
+    var ix = sample()
+    var id: bytes = seq_new()
+    for i in 0..65537 {
+        push(id, 'i')
+    }
+    let d = kaolin::doc_new_bytes(&id)
+    match kaolin::add(&mut ix, &d) {
+        Ok(n) => { return false }
+        Err(e) => {
+            match e {
+                TooLarge => { return true }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+fn test_add_document_without_fields() -> bool {
+    var ix = sample()
+    let d = kaolin::doc_new("empty")
+    match kaolin::add(&mut ix, &d) {
+        Ok(n) => { return n == 6 && kaolin::doc_count(&ix) == 7 && kaolin::field_length(&ix, n, "body") == 0 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_doc_id_and_number() -> bool {
+    var ix = sample()
+    let id3 = kaolin::doc_id(&ix, 2)
+    let bad = kaolin::doc_id(&ix, 99)
+    let neg = kaolin::doc_id(&ix, -1)
+    return eqs(&id3, "d3") && len(bad) == 0 && len(neg) == 0 && kaolin::doc_number_str(&ix, "d5") == 4 && kaolin::doc_number_str(&ix, "zz") == -1
+}
+
+fn test_doc_new_bytes_any_id() -> bool {
+    var ix = sample()
+    var id: bytes = seq_new()
+    push(id, 0)
+    push(id, 255)
+    var d = kaolin::doc_new_bytes(&id)
+    kaolin::doc_add_bytes(&mut d, "body", &id)
+    match kaolin::add(&mut ix, &d) {
+        Ok(n) => {
+            let back = kaolin::doc_id(&ix, n)
+            return std::bytes_eq(&back, &id) && kaolin::doc_number(&ix, &id) == n
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_stored_values() -> bool {
+    var ix = sample()
+    let t = kaolin::stored(&ix, 0, "title")
+    let g = kaolin::stored(&ix, 0, "tag")
+    let none = kaolin::stored(&ix, 0, "nofield")
+    let bad = kaolin::stored(&ix, 77, "title")
+    return eqs(&t, "The quick brown fox") && eqs(&g, "animals") && len(none) == 0 && len(bad) == 0
+}
+
+fn test_unstored_field_empty() -> bool {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    let f = kaolin::add_text_field(&mut ix, "body", 1.0, false)
+    var d = kaolin::doc_new("x")
+    kaolin::doc_add(&mut d, "body", "secret text")
+    let r = kaolin::add(&mut ix, &d)
+    let s = kaolin::stored(&ix, 0, "body")
+    return len(s) == 0 && eqs(&ids(&mut ix, "secret"), "x")
+}
+
+fn test_multi_valued_stored_joined() -> bool {
+    var ix = sample()
+    var d = kaolin::doc_new("m")
+    kaolin::doc_add(&mut d, "title", "first value")
+    kaolin::doc_add(&mut d, "title", "second value")
+    let r = kaolin::add(&mut ix, &d)
+    let s = kaolin::stored(&ix, 6, "title")
+    return eqs(&s, "first value\nsecond value")
+}
+
+fn test_multi_valued_field_length() -> bool {
+    var ix = sample()
+    var d = kaolin::doc_new("m")
+    kaolin::doc_add(&mut d, "body", "one two")
+    kaolin::doc_add(&mut d, "body", "three the")
+    kaolin::doc_add(&mut d, "tag", "x")
+    kaolin::doc_add(&mut d, "tag", "y")
+    let r = kaolin::add(&mut ix, &d)
+    return kaolin::field_length(&ix, 6, "body") == 3 && kaolin::field_length(&ix, 6, "tag") == 2 && kaolin::field_length(&ix, 6, "title") == 0 && kaolin::field_length(&ix, 6, "zzz") == -1
+}
+
+fn test_field_length_counts_terms() -> bool {
+    var ix = sample()
+    return kaolin::field_length(&ix, 0, "title") == 3 && kaolin::field_length(&ix, 0, "body") == 7
+}
+
+fn test_delete() -> bool {
+    var ix = sample()
+    let r = kaolin::delete_str(&mut ix, "d2")
+    let again = kaolin::delete_str(&mut ix, "d2")
+    let missing = kaolin::delete_str(&mut ix, "nope")
+    return r && !again && !missing && kaolin::doc_count(&ix) == 5 && !kaolin::is_live(&ix, 1) && kaolin::doc_number_str(&ix, "d2") == -1 && check(&mut ix, "dog", "d1")
+}
+
+fn test_delete_bytes() -> bool {
+    var ix = sample()
+    let id = b("d1")
+    return kaolin::delete(&mut ix, &id) && check(&mut ix, "fox", "")
+}
+
+fn test_delete_frees_stored() -> bool {
+    var ix = sample()
+    let before = kaolin::stats(&ix)
+    let r = kaolin::delete_str(&mut ix, "d3")
+    let after = kaolin::stats(&ix)
+    let s = kaolin::stored(&ix, 2, "title")
+    return after.stored_bytes < before.stored_bytes && len(s) == 0 && after.deleted == 1 && after.docs == 5
+}
+
+fn test_update_replaces() -> bool {
+    var ix = sample()
+    add_doc(&mut ix, "d1", "Slow green turtle", "A turtle walks.", "reptiles")
+    return check(&mut ix, "fox", "") && check(&mut ix, "turtle", "d1") && kaolin::doc_number_str(&ix, "d1") == 6 && kaolin::doc_count(&ix) == 6 && check(&mut ix, "tag:animals", "d2")
+}
+
+fn test_update_twice() -> bool {
+    var ix = sample()
+    add_doc(&mut ix, "d4", "v2", "second version", "")
+    add_doc(&mut ix, "d4", "v3", "third version", "")
+    let st = kaolin::stats(&ix)
+    return check(&mut ix, "version", "d4") && check(&mut ix, "third", "d4") && check(&mut ix, "second", "") && st.deleted == 2 && st.docs == 6
+}
+
+fn test_readd_after_delete() -> bool {
+    var ix = sample()
+    let r = kaolin::delete_str(&mut ix, "d5")
+    add_doc(&mut ix, "d5", "Search again", "engines", "computing")
+    return check(&mut ix, "search", "d3,d6,d5") && kaolin::doc_number_str(&ix, "d5") == 6
+}
+
+fn test_stats() -> bool {
+    var ix = sample()
+    let s = kaolin::stats(&ix)
+    return s.docs == 6 && s.deleted == 0 && s.fields == 3 && s.terms > 40 && s.postings_bytes > 100 && s.stored_bytes > 300
+}
+
+fn test_compact_drops_deleted() -> bool {
+    var ix = sample()
+    let a = kaolin::delete_str(&mut ix, "d1")
+    let c = kaolin::delete_str(&mut ix, "d3")
+    let before = kaolin::stats(&ix)
+    kaolin::compact(&mut ix)
+    let after = kaolin::stats(&ix)
+    return after.docs == 4 && after.deleted == 0 && after.terms < before.terms && after.postings_bytes < before.postings_bytes && kaolin::doc_number_str(&ix, "d2") == 0 && kaolin::doc_number_str(&ix, "d6") == 3
+}
+
+fn test_compact_keeps_results() -> bool {
+    var ix = sample()
+    let a = kaolin::delete_str(&mut ix, "d2")
+    add_doc(&mut ix, "d7", "Dog days", "A brown dog in the sun", "animals")
+    let r1 = ranked(&mut ix, "brown OR dog OR quick", 0, 10)
+    kaolin::compact(&mut ix)
+    let r2 = ranked(&mut ix, "brown OR dog OR quick", 0, 10)
+    return std::bytes_eq(&r1, &r2) && check(&mut ix, "\"brown dog\"", "d7") && check(&mut ix, "tag:animals", "d1,d7")
+}
+
+fn test_compact_keeps_scores() -> bool {
+    var ix = sample()
+    let a = kaolin::delete_str(&mut ix, "d4")
+    let s1 = score_of(&mut ix, "search engine", "d5")
+    kaolin::compact(&mut ix)
+    let s2 = score_of(&mut ix, "search engine", "d5")
+    return s1 > 0.0 && s1 == s2
+}
+
+fn test_compact_stored_follows() -> bool {
+    var ix = sample()
+    let a = kaolin::delete_str(&mut ix, "d1")
+    kaolin::compact(&mut ix)
+    let t = kaolin::stored(&ix, 0, "title")
+    let id = kaolin::doc_id(&ix, 0)
+    return eqs(&t, "Lazy dogs") && eqs(&id, "d2")
+}
+
+fn test_compact_without_deletes_is_noop() -> bool {
+    var ix = sample()
+    let before = kaolin::save_bytes(&ix)
+    kaolin::compact(&mut ix)
+    let after = kaolin::save_bytes(&ix)
+    return std::bytes_eq(&before, &after)
+}
+
+fn test_compact_everything_deleted() -> bool {
+    var ix = sample()
+    for i in 1..7 {
+        var id = b("d")
+        std::append_i64_decimal(&mut id, i as i64)
+        let r = kaolin::delete(&mut ix, &id)
+    }
+    kaolin::compact(&mut ix)
+    let s = kaolin::stats(&ix)
+    add_doc(&mut ix, "n", "new", "fresh start", "")
+    return s.docs == 0 && s.terms == 0 && check(&mut ix, "fresh", "n") && kaolin::doc_number_str(&ix, "n") == 0
+}
+
+fn test_compact_then_prefix() -> bool {
+    var ix = sample()
+    let r = ids(&mut ix, "sea*")
+    let a = kaolin::delete_str(&mut ix, "d5")
+    kaolin::compact(&mut ix)
+    return eqs(&r, "d3,d5,d6") && check(&mut ix, "sea*", "d3,d6")
+}
+
+fn test_is_live_bounds() -> bool {
+    var ix = sample()
+    return kaolin::is_live(&ix, 0) && !kaolin::is_live(&ix, -1) && !kaolin::is_live(&ix, 6)
+}
+
+// ---------------------------------------------------------------------------
+// Query parsing
+// ---------------------------------------------------------------------------
+
+fn perr(q: &str, kind: &str, at: i32) -> bool {
+    var ix = sample()
+    match kaolin::parse_str(&mut ix, q) {
+        Ok(x) => {
+            print("parsed")
+            return false
+        }
+        Err(e) => {
+            let k = kind_name(e.kind)
+            if !std::bytes_eq_str(&b(&k), kind) || e.offset != at {
+                var m = b(&k)
+                push(m, '@')
+                std::append_i64_decimal(&mut m, e.offset as i64)
+                print(&m)
+                return false
+            }
+            return true
+        }
+    }
+}
+
+// The root node's kind of a parsed query, or -1.
+fn root_kind(ix: &mut Index, q: &str) -> i32 {
+    match kaolin::parse_str(ix, q) {
+        Ok(x) => {
+            if x.root < 0 {
+                return -1
+            }
+            return x.nodes[x.root].kind
+        }
+        Err(e) => { return -2 }
+    }
+}
+
+fn test_parse_error_empty() -> bool {
+    return perr("", "Empty", 0) && perr("  \t\n", "Empty", 0)
+}
+
+fn test_parse_error_trailing_and() -> bool {
+    return perr("fox AND", "MissingTerm", 7) && perr("fox AND  ", "MissingTerm", 9)
+}
+
+fn test_parse_error_trailing_or() -> bool {
+    return perr("fox OR", "MissingTerm", 6)
+}
+
+fn test_parse_error_leading_and() -> bool {
+    return perr("AND fox", "MisplacedOperator", 0) && perr("OR", "MisplacedOperator", 0)
+}
+
+fn test_parse_error_double_operator() -> bool {
+    return perr("fox OR OR dog", "MisplacedOperator", 7) && perr("fox AND OR dog", "MisplacedOperator", 8)
+}
+
+fn test_parse_error_missing_close() -> bool {
+    return perr("(fox", "MissingClose", 0) && perr("dog (fox OR (cat)", "MissingClose", 4) && perr("fox (", "MissingClose", 4)
+}
+
+fn test_parse_error_unexpected_close() -> bool {
+    return perr("fox)", "UnexpectedClose", 3) && perr("(fox))", "UnexpectedClose", 5)
+}
+
+fn test_parse_error_empty_group() -> bool {
+    return perr("()", "MissingTerm", 1) && perr("fox AND ( )", "MissingTerm", 10)
+}
+
+fn test_parse_error_unterminated_phrase() -> bool {
+    return perr("\"fox", "UnterminatedPhrase", 0) && perr("dog \"fox jumps", "UnterminatedPhrase", 4)
+}
+
+fn test_parse_error_unknown_field() -> bool {
+    return perr("nope:fox", "UnknownField", 0) && perr("fox Title:dog", "UnknownField", 4) && perr(":fox", "UnknownField", 0)
+}
+
+fn test_parse_error_field_without_term() -> bool {
+    return perr("title:", "MissingTerm", 6) && perr("title: fox", "MissingTerm", 6) && perr("(title:)", "MissingTerm", 7)
+}
+
+fn test_parse_error_wildcards() -> bool {
+    return perr("*fox", "BadWildcard", 0) && perr("fo*x", "BadWildcard", 3) && perr("e-ma*", "BadWildcard", 0)
+}
+
+fn test_parse_error_fuzzy() -> bool {
+    return perr("fox~3", "BadFuzzy", 4) && perr("fox~x", "BadFuzzy", 4) && perr("~fox", "BadFuzzy", 0) && perr("fox~1x", "BadFuzzy", 5) && perr("fox-box~1", "BadFuzzy", 0)
+}
+
+fn test_parse_error_phrase_suffix() -> bool {
+    return perr("\"a b\"~1", "BadFuzzy", 5) && perr("\"a b\"*", "BadWildcard", 5)
+}
+
+fn test_parse_error_lonely_modifiers() -> bool {
+    return perr("- fox", "MisplacedOperator", 0) && perr("fox -", "MisplacedOperator", 4) && perr("--fox", "MisplacedOperator", 1) && perr("+-fox", "MisplacedOperator", 1) && perr("(fox +)", "MisplacedOperator", 5)
+}
+
+fn test_parse_error_not() -> bool {
+    return perr("NOT", "MissingTerm", 3) && perr("fox NOT", "MissingTerm", 7) && perr("NOT NOT fox", "MisplacedOperator", 4) && perr("NOT )", "MissingTerm", 4)
+}
+
+fn test_parse_error_too_deep() -> bool {
+    var q: bytes = seq_new()
+    for i in 0..33 {
+        push(q, '(')
+    }
+    std::append_str(&mut q, "fox")
+    for i in 0..33 {
+        push(q, ')')
+    }
+    var ix = sample()
+    match kaolin::parse(&mut ix, &q) {
+        Ok(x) => { return false }
+        Err(e) => {
+            match e.kind {
+                TooComplex => { return e.offset == 32 }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+fn test_parse_32_deep_ok() -> bool {
+    var q: bytes = seq_new()
+    for i in 0..32 {
+        push(q, '(')
+    }
+    std::append_str(&mut q, "fox")
+    for i in 0..32 {
+        push(q, ')')
+    }
+    var ix = sample()
+    match kaolin::parse(&mut ix, &q) {
+        Ok(x) => {
+            let r = kaolin::search(&mut ix, &x, 0, 10)
+            return r.total == 1
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_too_many_clauses() -> bool {
+    var q: bytes = seq_new()
+    for i in 0..1025 {
+        std::append_str(&mut q, "fox ")
+    }
+    var ix = sample()
+    match kaolin::parse(&mut ix, &q) {
+        Ok(x) => { return false }
+        Err(e) => {
+            match e.kind {
+                TooComplex => { return true }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+fn test_parse_1024_clauses_ok() -> bool {
+    var q: bytes = seq_new()
+    for i in 0..1024 {
+        std::append_str(&mut q, "fox ")
+    }
+    var ix = sample()
+    match kaolin::parse(&mut ix, &q) {
+        Ok(x) => {
+            let r = kaolin::search(&mut ix, &x, 0, 5)
+            return r.total == 1
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_too_long() -> bool {
+    var q: bytes = seq_new()
+    for i in 0..65537 {
+        push(q, 'a')
+    }
+    var ix = sample()
+    match kaolin::parse(&mut ix, &q) {
+        Ok(x) => { return false }
+        Err(e) => {
+            match e.kind {
+                TooComplex => { return e.offset == 65536 }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+fn test_parse_node_kinds() -> bool {
+    var ix = sample()
+    return root_kind(&mut ix, "fox") == 1 && root_kind(&mut ix, "\"brown fox\"") == 2 && root_kind(&mut ix, "comput*") == 3 && root_kind(&mut ix, "fox~") == 4 && root_kind(&mut ix, "fox dog") == 5 && root_kind(&mut ix, "the") == 0
+}
+
+fn test_parse_single_word_phrase_is_term() -> bool {
+    var ix = sample()
+    return root_kind(&mut ix, "\"fox\"") == 1 && root_kind(&mut ix, "\"the fox\"") == 1 && root_kind(&mut ix, "\"the\"") == 0
+}
+
+fn test_parse_hyphenated_word_is_phrase() -> bool {
+    var ix = sample()
+    match kaolin::parse_str(&mut ix, "full-text") {
+        Ok(q) => {
+            let n = q.nodes[q.root]
+            return n.kind == 2 && n.b == 2 && eqs(&q.terms[n.a], "full") && q.tpos[n.a + 1] == 1
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_fuzzy_edits() -> bool {
+    var ix = sample()
+    var ok = true
+    match kaolin::parse_str(&mut ix, "fox~0 dog~2 cat~") {
+        Ok(q) => {
+            let root = q.nodes[q.root]
+            let a = q.nodes[q.kids[root.a]]
+            let c = q.nodes[q.kids[root.a + 1]]
+            let d = q.nodes[q.kids[root.a + 2]]
+            ok = a.b == 0 && c.b == 2 && d.b == 1 && a.kind == 4
+        }
+        Err(e) => { ok = false }
+    }
+    return ok
+}
+
+fn test_parse_occurs() -> bool {
+    var ix = sample()
+    match kaolin::parse_str(&mut ix, "fox -dog +cat") {
+        Ok(q) => {
+            let root = q.nodes[q.root]
+            return root.kind == 5 && root.b == 3 && q.nodes[q.kids[root.a]].occur == 1 && q.nodes[q.kids[root.a + 1]].occur == 2 && q.nodes[q.kids[root.a + 2]].occur == 1
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_or_occurs() -> bool {
+    var ix = sample()
+    match kaolin::parse_str(&mut ix, "fox OR -dog OR +cat") {
+        Ok(q) => {
+            let root = q.nodes[q.root]
+            return root.kind == 5 && q.nodes[q.kids[root.a]].occur == 0 && q.nodes[q.kids[root.a + 1]].occur == 2 && q.nodes[q.kids[root.a + 2]].occur == 1
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_field_applies_to_group() -> bool {
+    var ix = sample()
+    match kaolin::parse_str(&mut ix, "title:(fox OR dog) cat") {
+        Ok(q) => {
+            let root = q.nodes[q.root]
+            let g = q.nodes[q.kids[root.a]]
+            let x = q.nodes[q.kids[g.a]]
+            let c = q.nodes[q.kids[root.a + 1]]
+            return x.field == 0 && c.field == -1
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_keywords_need_capitals_and_boundaries() -> bool {
+    return on_sample("fox and dog", "d1") && on_sample("ANDROID", "") && on_sample("fox or dog", "d1")
+}
+
+fn test_parse_keyword_before_paren_and_quote() -> bool {
+    return on_sample("fox OR(sleep)", "d1,d2") && on_sample("fox OR\"brown dog\"", "d1,d2") && on_sample("dog AND(fox)", "d1")
+}
+
+fn test_parse_whitespace_variants() -> bool {
+    return on_sample("\tfox\n OR\r\n dog ", "d1,d2")
+}
+
+fn test_parse_prefix_is_folded_not_stemmed() -> bool {
+    var ix = sample()
+    match kaolin::parse_str(&mut ix, "RUNNING*") {
+        Ok(q) => { return eqs(&q.terms[q.nodes[q.root].a], "running") }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_fuzzy_term_is_stemmed() -> bool {
+    var ix = sample()
+    match kaolin::parse_str(&mut ix, "Runnings~1") {
+        Ok(q) => { return eqs(&q.terms[q.nodes[q.root].a], "run") }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_keyword_value_raw() -> bool {
+    var ix = sample()
+    match kaolin::parse_str(&mut ix, "tag:\"Two Words!\"") {
+        Ok(q) => {
+            let n = q.nodes[q.root]
+            return n.kind == 1 && n.field == 2 && eqs(&q.terms[n.a], "Two Words!")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_append_parse_error() -> bool {
+    var out: bytes = seq_new()
+    kaolin::append_parse_error(&mut out, ParseError { kind: ParseErrorKind::UnknownField, offset: 4 })
+    var o2: bytes = seq_new()
+    kaolin::append_parse_error(&mut o2, ParseError { kind: ParseErrorKind::Empty, offset: 0 })
+    return eqs(&out, "unknown field at byte 4") && eqs(&o2, "empty query at byte 0")
+}
+
+fn test_search_str_reports_error() -> bool {
+    var ix = sample()
+    match kaolin::search_str(&mut ix, "fox AND", 0, 10) {
+        Ok(r) => { return false }
+        Err(e) => {
+            match e.kind {
+                MissingTerm => { return e.offset == 7 }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Query semantics
+// ---------------------------------------------------------------------------
+
+fn test_q_term() -> bool {
+    return on_sample("fox", "d1") && on_sample("dog", "d1,d2")
+}
+
+fn test_q_term_stemmed() -> bool {
+    return on_sample("dogs", "d1,d2") && on_sample("runner", "d4") && on_sample("RUN", "d4")
+}
+
+fn test_q_term_case_and_accents() -> bool {
+    return on_sample("CAFÉ", "d3") && on_sample("cafe", "d3") && on_sample("Resume", "d3") && on_sample("naive", "d3")
+}
+
+fn test_q_term_missing() -> bool {
+    return on_sample("zebra", "")
+}
+
+fn test_q_and_implicit() -> bool {
+    return on_sample("lazy dog", "d1,d2") && on_sample("fox dog", "d1") && on_sample("fox sleep", "")
+}
+
+fn test_q_and_explicit() -> bool {
+    return on_sample("brown AND lazy", "d1,d2") && on_sample("fox AND sleep", "")
+}
+
+fn test_q_or() -> bool {
+    return on_sample("fox OR runs", "d1,d4") && on_sample("zebra OR fox", "d1")
+}
+
+fn test_q_and_binds_tighter_than_or() -> bool {
+    return on_sample("fox sleep OR engine", "d5,d6") && on_sample("engine OR fox dog", "d1,d5,d6")
+}
+
+fn test_q_parentheses() -> bool {
+    return on_sample("(fox OR sleep) AND brown", "d1,d2") && on_sample("((fox))", "d1")
+}
+
+fn test_q_minus() -> bool {
+    return on_sample("dog -fox", "d2") && on_sample("dog -zebra", "d1,d2")
+}
+
+fn test_q_not() -> bool {
+    return on_sample("dog NOT fox", "d2") && on_sample("dog AND NOT fox", "d2")
+}
+
+fn test_q_only_negative() -> bool {
+    return on_sample("NOT dog", "d3,d4,d5,d6") && on_sample("-dog -search", "d4")
+}
+
+fn test_q_negative_group() -> bool {
+    return on_sample("-(dog OR fox OR runs)", "d3,d5,d6")
+}
+
+fn test_q_or_with_negation() -> bool {
+    return on_sample("fox OR dog OR -sleep", "d1") && on_sample("fox OR dog OR -lazy", "") && on_sample("engine OR -search", "")
+}
+
+fn test_q_plus_in_or_group() -> bool {
+    return on_sample("fox OR +dog", "d1,d2") && on_sample("+fox OR dog", "d1")
+}
+
+fn test_q_plus_in_and_group() -> bool {
+    return on_sample("+fox +dog", "d1") && on_sample("+fox", "d1")
+}
+
+fn test_q_default_or() -> bool {
+    var ix = sample()
+    ix.default_and = false
+    return check(&mut ix, "fox sleep", "d1,d2") && check(&mut ix, "+fox dog", "d1") && check(&mut ix, "fox dog -lazy", "") && check(&mut ix, "fox AND dog runs", "d1,d4")
+}
+
+fn test_q_phrase() -> bool {
+    return on_sample("\"brown fox\"", "d1") && on_sample("\"brown dog\"", "d2") && on_sample("\"fox brown\"", "")
+}
+
+fn test_q_phrase_across_fields_counts() -> bool {
+    return on_sample("\"lazy dog\"", "d1,d2") && on_sample("\"quick start\"", "d6")
+}
+
+fn test_q_phrase_with_stopword_gap() -> bool {
+    return on_sample("\"start the engine\"", "d6") && on_sample("\"start engine\"", "") && on_sample("\"start a engine\"", "d6")
+}
+
+fn test_q_phrase_three_words() -> bool {
+    return on_sample("\"quick brown fox\"", "d1") && on_sample("\"quick brown dog\"", "")
+}
+
+fn test_q_phrase_stemmed() -> bool {
+    return on_sample("\"search engine\"", "d5") && on_sample("\"engines quickly\"", "d6") && on_sample("\"quickly engines\"", "")
+}
+
+fn test_q_phrase_repeated_term() -> bool {
+    var ix = sample()
+    add_doc(&mut ix, "r", "", "buffalo buffalo buffalo", "")
+    add_doc(&mut ix, "s", "", "buffalo cow buffalo", "")
+    return check(&mut ix, "\"buffalo buffalo\"", "r") && check(&mut ix, "\"buffalo buffalo buffalo\"", "r") && check(&mut ix, "buffalo", "r,s")
+}
+
+fn test_q_phrase_not_across_values() -> bool {
+    var ix = sample()
+    var d = kaolin::doc_new("mv")
+    kaolin::doc_add(&mut d, "body", "alpha beta")
+    kaolin::doc_add(&mut d, "body", "gamma delta")
+    let r = kaolin::add(&mut ix, &d)
+    return check(&mut ix, "\"beta gamma\"", "") && check(&mut ix, "\"gamma delta\"", "mv") && check(&mut ix, "beta gamma", "mv")
+}
+
+fn test_q_hyphenated_word() -> bool {
+    return on_sample("full-text", "d5") && on_sample("text-full", "")
+}
+
+fn test_q_field_restriction() -> bool {
+    return on_sample("title:dog", "d2") && on_sample("body:fox", "d1") && on_sample("title:engine", "d5") && on_sample("body:engine", "d5,d6")
+}
+
+fn test_q_field_group() -> bool {
+    return on_sample("title:(quick OR lazy)", "d1,d2,d6") && on_sample("title:(quick lazy)", "")
+}
+
+fn test_q_field_phrase() -> bool {
+    return on_sample("title:\"quick start\"", "d6") && on_sample("title:\"brown dog\"", "")
+}
+
+fn test_q_keyword_field() -> bool {
+    return on_sample("tag:computing", "d5,d6") && on_sample("tag:Computing", "") && on_sample("tag:\"animals\"", "d1,d2")
+}
+
+fn test_q_keyword_not_searched_unfielded() -> bool {
+    return on_sample("animals", "") && on_sample("misc", "") && on_sample("sport", "")
+}
+
+fn test_q_keyword_prefix_and_fuzzy() -> bool {
+    return on_sample("tag:comp*", "d5,d6") && on_sample("tag:animal~1", "d1,d2") && on_sample("tag:a*", "d1,d2")
+}
+
+fn test_q_keyword_with_spaces() -> bool {
+    var ix = sample()
+    add_doc(&mut ix, "k", "", "", "New York")
+    return check(&mut ix, "tag:\"New York\"", "k") && check(&mut ix, "tag:New", "")
+}
+
+fn test_q_prefix() -> bool {
+    return on_sample("comput*", "d3") && on_sample("run*", "d4") && on_sample("sea*", "d3,d5,d6") && on_sample("qu*", "d1,d6")
+}
+
+fn test_q_prefix_matches_indexed_stems() -> bool {
+    return on_sample("runners*", "") && on_sample("runner*", "d4") && on_sample("engin*", "d5,d6") && on_sample("engine*", "")
+}
+
+fn test_q_prefix_in_field() -> bool {
+    return on_sample("title:sea*", "d5") && on_sample("body:qui*", "d1,d6")
+}
+
+fn test_q_prefix_folded() -> bool {
+    return on_sample("CAF*", "d3") && on_sample("résu*", "d3")
+}
+
+fn test_q_prefix_stopword_kept() -> bool {
+    var ix = sample()
+    add_doc(&mut ix, "t", "", "there and theory", "")
+    return check(&mut ix, "the*", "t")
+}
+
+fn test_q_prefix_max_expansions() -> bool {
+    var ix = kaolin::index_new(kaolin::analyzer_simple())
+    let f = kaolin::add_text_field(&mut ix, "body", 1.0, false)
+    add_doc(&mut ix, "a", "", "", "")
+    var d1 = kaolin::doc_new("a")
+    kaolin::doc_add(&mut d1, "body", "pa")
+    var d2 = kaolin::doc_new("b")
+    kaolin::doc_add(&mut d2, "body", "pb")
+    var d3 = kaolin::doc_new("c")
+    kaolin::doc_add(&mut d3, "body", "pc")
+    let r1 = kaolin::add(&mut ix, &d3)
+    let r2 = kaolin::add(&mut ix, &d1)
+    let r3 = kaolin::add(&mut ix, &d2)
+    ix.max_expansions = 2
+    let two = ids(&mut ix, "p*")
+    ix.max_expansions = 0
+    let one = ids(&mut ix, "p*")
+    return eqs(&two, "a,b") && eqs(&one, "a")
+}
+
+fn test_q_fuzzy() -> bool {
+    return on_sample("fux~1", "d1,d5") && on_sample("fux~0", "") && on_sample("dgo~1", "") && on_sample("dgo~2", "d1,d2")
+}
+
+fn test_q_fuzzy_default_one_edit() -> bool {
+    return on_sample("fux~", "d1,d5") && on_sample("fxo~", "")
+}
+
+fn test_q_fuzzy_stemmed_target() -> bool {
+    return on_sample("lazzy~1", "d1,d2") && on_sample("conection~1", "d3")
+}
+
+fn test_q_fuzzy_in_field() -> bool {
+    return on_sample("title:dgo~2", "d2") && on_sample("body:quik~1", "d1,d6")
+}
+
+fn test_q_fuzzy_code_points() -> bool {
+    var ix = sample()
+    var a = kaolin::analyzer_simple()
+    a.fold_accents = false
+    var ix2 = kaolin::index_new(a)
+    let f = kaolin::add_text_field(&mut ix2, "body", 1.0, false)
+    var d = kaolin::doc_new("x")
+    kaolin::doc_add(&mut d, "body", "naïve")
+    let r = kaolin::add(&mut ix2, &d)
+    return check(&mut ix2, "naive~1", "x") && check(&mut ix2, "naïv~1", "x")
+}
+
+fn test_q_fuzzy_max_expansions_closest_first() -> bool {
+    var ix = kaolin::index_new(kaolin::analyzer_simple())
+    let f = kaolin::add_text_field(&mut ix, "body", 1.0, false)
+    var d1 = kaolin::doc_new("far")
+    kaolin::doc_add(&mut d1, "body", "cbxy")
+    var d2 = kaolin::doc_new("near")
+    kaolin::doc_add(&mut d2, "body", "cbxz")
+    let r1 = kaolin::add(&mut ix, &d1)
+    let r2 = kaolin::add(&mut ix, &d2)
+    ix.max_expansions = 1
+    return check(&mut ix, "cbxz~2", "near")
+}
+
+fn test_q_stopword_only() -> bool {
+    var ix = sample()
+    match kaolin::search_str(&mut ix, "the", 0, 10) {
+        Ok(r) => { return r.total == 0 && len(r.docs) == 0 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_q_stopword_dropped_from_and() -> bool {
+    return on_sample("the fox", "d1") && on_sample("fox AND the", "d1") && on_sample("-the fox", "d1")
+}
+
+fn test_q_stopword_only_group() -> bool {
+    return on_sample("fox OR (the AND a)", "d1") && on_sample("(the) fox", "d1")
+}
+
+fn test_q_unicode_text() -> bool {
+    var ix = sample()
+    add_doc(&mut ix, "u", "東京タワー", "Привет мир — Größe", "")
+    return check(&mut ix, "東京タワー", "u") && check(&mut ix, "ПРИВЕТ", "u") && check(&mut ix, "grosse", "u") && check(&mut ix, "\"привет мир\"", "u")
+}
+
+fn test_q_deleted_documents_never_match() -> bool {
+    var ix = sample()
+    let r = kaolin::delete_str(&mut ix, "d1")
+    return check(&mut ix, "NOT zebra", "d2,d3,d4,d5,d6") && check(&mut ix, "qu*", "d6") && check(&mut ix, "\"brown fox\"", "") && check(&mut ix, "fux~1", "d5")
+}
+
+fn test_q_empty_index() -> bool {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    schema(&mut ix)
+    return check(&mut ix, "fox", "") && check(&mut ix, "NOT fox", "") && check(&mut ix, "f*", "") && check(&mut ix, "fox~1", "")
+}
+
+fn test_q_field_with_dots_and_dashes() -> bool {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    let f = kaolin::add_text_field(&mut ix, "meta.sub-name", 1.0, false)
+    var d = kaolin::doc_new("x")
+    kaolin::doc_add(&mut d, "meta.sub-name", "value")
+    let r = kaolin::add(&mut ix, &d)
+    return check(&mut ix, "meta.sub-name:value", "x")
+}
+
+// ---------------------------------------------------------------------------
+// Scoring and ranking
+// ---------------------------------------------------------------------------
+
+fn fruit() -> Index {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    let f = kaolin::add_text_field(&mut ix, "body", 1.0, true)
+    var a = kaolin::doc_new("a")
+    kaolin::doc_add(&mut a, "body", "apple banana apple")
+    var c = kaolin::doc_new("b")
+    kaolin::doc_add(&mut c, "body", "apple cherry")
+    var d = kaolin::doc_new("c")
+    kaolin::doc_add(&mut d, "body", "banana")
+    let r1 = kaolin::add(&mut ix, &a)
+    let r2 = kaolin::add(&mut ix, &c)
+    let r3 = kaolin::add(&mut ix, &d)
+    return ix
+}
+
+fn test_score_single_term_by_hand() -> bool {
+    var ix = fruit()
+    // N = 3, df(apple) = 2, avgdl = 6 / 3 = 2.
+    let idf = 0.47000362924573558
+    let sa = score_of(&mut ix, "apple", "a")
+    let sb = score_of(&mut ix, "apple", "b")
+    let want_a = idf * (2.0 * 2.2 / (2.0 + 1.2 * (0.25 + 0.75 * 3.0 / 2.0)))
+    return close(sa, want_a, 1.0e-15) && close(sb, idf, 1.0e-15) && close(kaolin::ln(1.6), idf, 1.0e-16)
+}
+
+fn test_score_two_terms_add() -> bool {
+    var ix = fruit()
+    let s1 = score_of(&mut ix, "apple", "a")
+    let s2 = score_of(&mut ix, "banana", "a")
+    let both = score_of(&mut ix, "apple banana", "a")
+    let either = score_of(&mut ix, "apple OR banana", "a")
+    return both == s1 + s2 && either == s1 + s2
+}
+
+fn test_score_optional_clause_adds() -> bool {
+    var ix = fruit()
+    let s1 = score_of(&mut ix, "apple", "a")
+    let s2 = score_of(&mut ix, "banana", "a")
+    let x = score_of(&mut ix, "apple OR +banana", "a")
+    let only_b = score_of(&mut ix, "apple OR +cherry", "b")
+    let sc = score_of(&mut ix, "cherry", "b")
+    let sap = score_of(&mut ix, "apple", "b")
+    return x == s2 + s1 && only_b == sc + sap
+}
+
+fn test_score_negative_only_is_zero() -> bool {
+    var ix = fruit()
+    return score_of(&mut ix, "-apple", "c") == 0.0
+}
+
+fn test_score_field_boost() -> bool {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    let t = kaolin::add_text_field(&mut ix, "title", 2.0, false)
+    let x = kaolin::add_text_field(&mut ix, "body", 1.0, false)
+    var a = kaolin::doc_new("x")
+    kaolin::doc_add(&mut a, "title", "zeta")
+    var c = kaolin::doc_new("y")
+    kaolin::doc_add(&mut c, "body", "zeta")
+    let r1 = kaolin::add(&mut ix, &a)
+    let r2 = kaolin::add(&mut ix, &c)
+    let sx = score_of(&mut ix, "zeta", "x")
+    let sy = score_of(&mut ix, "zeta", "y")
+    return sx > 0.0 && sx == 2.0 * sy
+}
+
+fn test_score_zero_boost_field_matches() -> bool {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    let t = kaolin::add_text_field(&mut ix, "quiet", 0.0, false)
+    var a = kaolin::doc_new("x")
+    kaolin::doc_add(&mut a, "quiet", "zeta")
+    let r1 = kaolin::add(&mut ix, &a)
+    return check(&mut ix, "zeta", "x") && score_of(&mut ix, "zeta", "x") == 0.0
+}
+
+fn test_score_b_zero_ignores_length() -> bool {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    let f = kaolin::add_text_field(&mut ix, "body", 1.0, false)
+    add_body(&mut ix, "short", "apple")
+    add_body(&mut ix, "long", "apple pear plum fig kiwi")
+    ix.b = 0.0
+    let s1 = score_of(&mut ix, "apple", "short")
+    let s2 = score_of(&mut ix, "apple", "long")
+    ix.b = 0.75
+    let s3 = score_of(&mut ix, "apple", "short")
+    let s4 = score_of(&mut ix, "apple", "long")
+    return s1 == s2 && s3 > s4
+}
+
+fn test_score_k1_zero_ignores_frequency() -> bool {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    let f = kaolin::add_text_field(&mut ix, "body", 1.0, false)
+    add_body(&mut ix, "one", "apple pear")
+    add_body(&mut ix, "two", "apple apple")
+    add_body(&mut ix, "none", "fig")
+    ix.k1 = 0.0
+    let s1 = score_of(&mut ix, "apple", "one")
+    let s2 = score_of(&mut ix, "apple", "two")
+    return s1 == s2 && close(s1, kaolin::bm25_idf(3, 2), 1.0e-15)
+}
+
+fn test_score_bad_parameters_use_defaults() -> bool {
+    var ix = fruit()
+    let good = score_of(&mut ix, "apple", "a")
+    ix.k1 = 0.0 / 0.0
+    ix.b = 7.0
+    let bad = score_of(&mut ix, "apple", "a")
+    ix.k1 = -1.0
+    ix.b = -0.5
+    let bad2 = score_of(&mut ix, "apple", "a")
+    return good == bad && good == bad2
+}
+
+fn test_score_phrase_uses_idf_sum() -> bool {
+    var ix = fruit()
+    // "apple banana": only document a has it, once; dl 3, avgdl 2.
+    let idf = kaolin::bm25_idf(3, 2) + kaolin::bm25_idf(3, 2)
+    let want = idf * (1.0 * 2.2 / (1.0 + 1.2 * (0.25 + 0.75 * 3.0 / 2.0)))
+    return close(score_of(&mut ix, "\"apple banana\"", "a"), want, 1.0e-15)
+}
+
+fn test_score_deleted_documents_leave_statistics() -> bool {
+    var ix = fruit()
+    add_body(&mut ix, "d", "apple apple apple apple")
+    let r = kaolin::delete_str(&mut ix, "d")
+    let s = score_of(&mut ix, "apple", "b")
+    return close(s, kaolin::ln(1.6), 1.0e-15)
+}
+
+fn add_body(ix: &mut Index, id: &str, text: &str) {
+    var d = kaolin::doc_new(id)
+    kaolin::doc_add(&mut d, "body", text)
+    match kaolin::add(ix, &d) {
+        Ok(n) => { }
+        Err(e) => { }
+    }
+}
+
+fn test_rank_order() -> bool {
+    var ix = sample()
+    let r = ranked(&mut ix, "dog", 0, 10)
+    return eqs(&r, "d2,d1")
+}
+
+fn test_rank_title_boost_wins() -> bool {
+    var ix = sample()
+    let r = ranked(&mut ix, "search", 0, 10)
+    return eqs(&r, "d5,d6,d3") || eqs(&r, "d5,d3,d6")
+}
+
+fn test_rank_ties_by_document_number() -> bool {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    let f = kaolin::add_text_field(&mut ix, "body", 1.0, false)
+    add_body(&mut ix, "t1", "same words")
+    add_body(&mut ix, "t2", "same words")
+    add_body(&mut ix, "t3", "same words")
+    let r1 = ranked(&mut ix, "same", 0, 10)
+    add_body(&mut ix, "t1", "same words")
+    let r2 = ranked(&mut ix, "same", 0, 10)
+    return eqs(&r1, "t1,t2,t3") && eqs(&r2, "t2,t3,t1")
+}
+
+fn many() -> Index {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    let f = kaolin::add_text_field(&mut ix, "body", 1.0, false)
+    for i in 0..40 {
+        var t: bytes = seq_new()
+        for k in 0..(i * 7) % 11 + 1 {
+            std::append_str(&mut t, "apple ")
+        }
+        for k in 0..(i * 5) % 13 {
+            std::append_str(&mut t, "filler ")
+        }
+        var id = b("m")
+        std::append_i64_decimal(&mut id, i as i64)
+        var d = kaolin::doc_new_bytes(&id)
+        kaolin::doc_add_bytes(&mut d, "body", &t)
+        let r = kaolin::add(&mut ix, &d)
+    }
+    return ix
+}
+
+fn test_rank_sorted_descending() -> bool {
+    var ix = many()
+    match kaolin::search_str(&mut ix, "apple", 0, 100) {
+        Ok(r) => {
+            if r.total != 40 || len(r.docs) != 40 {
+                return false
+            }
+            for i in 1..len(r.docs) {
+                if r.scores[i] > r.scores[i - 1] {
+                    return false
+                }
+                if r.scores[i] == r.scores[i - 1] && r.docs[i] < r.docs[i - 1] {
+                    return false
+                }
+            }
+            return true
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_pagination_pages_concatenate() -> bool {
+    var ix = many()
+    let all = ranked(&mut ix, "apple", 0, 40)
+    var joined: bytes = seq_new()
+    var off = 0
+    while off < 40 {
+        let page = ranked(&mut ix, "apple", off, 7)
+        if len(joined) > 0 && len(page) > 0 {
+            push(joined, ',')
+        }
+        std::append_bytes(&mut joined, &page)
+        off = off + 7
+    }
+    return std::bytes_eq(&all, &joined)
+}
+
+fn test_topk_matches_full_sort() -> bool {
+    var ix = many()
+    let all = ranked(&mut ix, "apple OR filler", 0, 40)
+    var ok = true
+    for k in 1..12 {
+        let top = ranked(&mut ix, "apple OR filler", 0, k)
+        if len(top) > len(all) || !std::bytes_eq(&top, all[0:len(top)]) {
+            ok = false
+        }
+    }
+    return ok
+}
+
+fn test_pagination_edges() -> bool {
+    var ix = many()
+    match kaolin::search_str(&mut ix, "apple", 38, 10) {
+        Ok(r) => {
+            match kaolin::search_str(&mut ix, "apple", 100, 10) {
+                Ok(r2) => {
+                    match kaolin::search_str(&mut ix, "apple", -5, -3) {
+                        Ok(r3) => { return len(r.docs) == 2 && r.total == 40 && len(r2.docs) == 0 && r2.total == 40 && len(r3.docs) == 0 && r3.total == 40 }
+                        Err(e) => { return false }
+                    }
+                }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_pagination_huge_limit() -> bool {
+    var ix = many()
+    match kaolin::search_str(&mut ix, "apple", 2147483000, 2147483000) {
+        Ok(r) => { return len(r.docs) == 0 && r.total == 40 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_results_matches_ascending() -> bool {
+    var ix = sample()
+    match kaolin::search_str(&mut ix, "search OR quick OR dog", 0, 2) {
+        Ok(r) => {
+            if r.total != len(r.matches) || r.total != 5 {
+                return false
+            }
+            for i in 1..len(r.matches) {
+                if r.matches[i] <= r.matches[i - 1] {
+                    return false
+                }
+            }
+            return len(r.docs) == 2
+        }
+        Err(e) => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Facets
+// ---------------------------------------------------------------------------
+
+fn facet_text(ix: &mut Index, q: &str, field: &str, max: i32) -> bytes {
+    var out: bytes = seq_new()
+    match kaolin::search_str(ix, q, 0, 0) {
+        Ok(r) => {
+            let fc = kaolin::facets(ix, &r, field, max)
+            for i in 0..len(fc.values) {
+                if i > 0 {
+                    push(out, ' ')
+                }
+                std::append_bytes(&mut out, &fc.values[i])
+                push(out, '=')
+                std::append_i64_decimal(&mut out, fc.counts[i])
+            }
+        }
+        Err(e) => { std::append_str(&mut out, "ERR") }
+    }
+    return out
+}
+
+fn test_facets_all() -> bool {
+    var ix = sample()
+    return eqs(&facet_text(&mut ix, "NOT zebra", "tag", 10), "animals=2 computing=2 misc=1 sport=1")
+}
+
+fn test_facets_max() -> bool {
+    var ix = sample()
+    return eqs(&facet_text(&mut ix, "NOT zebra", "tag", 3), "animals=2 computing=2 misc=1") && eqs(&facet_text(&mut ix, "NOT zebra", "tag", 0), "")
+}
+
+fn test_facets_follow_matches() -> bool {
+    var ix = sample()
+    return eqs(&facet_text(&mut ix, "dog", "tag", 10), "animals=2") && eqs(&facet_text(&mut ix, "search", "tag", 10), "computing=2 misc=1")
+}
+
+fn test_facets_count_all_matches_not_page() -> bool {
+    var ix = sample()
+    match kaolin::search_str(&mut ix, "NOT zebra", 0, 1) {
+        Ok(r) => {
+            let fc = kaolin::facets(&ix, &r, "tag", 10)
+            return len(fc.values) == 4
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_facets_text_field_empty() -> bool {
+    var ix = sample()
+    return eqs(&facet_text(&mut ix, "dog", "title", 10), "") && eqs(&facet_text(&mut ix, "dog", "nofield", 10), "")
+}
+
+fn test_facets_multi_valued() -> bool {
+    var ix = sample()
+    var d = kaolin::doc_new("mv")
+    kaolin::doc_add(&mut d, "body", "dog")
+    kaolin::doc_add(&mut d, "tag", "animals")
+    kaolin::doc_add(&mut d, "tag", "pets")
+    kaolin::doc_add(&mut d, "tag", "pets")
+    let r = kaolin::add(&mut ix, &d)
+    return eqs(&facet_text(&mut ix, "dog", "tag", 10), "animals=3 pets=1")
+}
+
+fn test_facets_skip_deleted() -> bool {
+    var ix = sample()
+    let r = kaolin::delete_str(&mut ix, "d5")
+    return eqs(&facet_text(&mut ix, "NOT zebra", "tag", 10), "animals=2 computing=1 misc=1 sport=1")
+}
+
+fn test_facets_after_compact() -> bool {
+    var ix = sample()
+    let r = kaolin::delete_str(&mut ix, "d1")
+    kaolin::compact(&mut ix)
+    return eqs(&facet_text(&mut ix, "NOT zebra", "tag", 10), "computing=2 animals=1 misc=1 sport=1")
+}
+
+fn test_facets_unstored_keyword() -> bool {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    let f = kaolin::add_text_field(&mut ix, "body", 1.0, false)
+    let g = kaolin::add_keyword_field(&mut ix, "lang", false)
+    var d = kaolin::doc_new("x")
+    kaolin::doc_add(&mut d, "body", "hello")
+    kaolin::doc_add(&mut d, "lang", "en")
+    let r = kaolin::add(&mut ix, &d)
+    let s = kaolin::stored(&ix, 0, "lang")
+    return eqs(&facet_text(&mut ix, "hello", "lang", 5), "en=1") && len(s) == 0
+}
+
+// ---------------------------------------------------------------------------
+// Highlighting and snippets
+// ---------------------------------------------------------------------------
+
+fn offsets_text(ix: &mut Index, q: &str, doc: i32, field: &str) -> bytes {
+    var out: bytes = seq_new()
+    match kaolin::parse_str(ix, q) {
+        Ok(x) => {
+            let o = kaolin::match_offsets(ix, &x, doc, field)
+            for i in 0..len(o) {
+                if i > 0 {
+                    push(out, ',')
+                }
+                std::append_i64_decimal(&mut out, o[i] as i64)
+            }
+        }
+        Err(e) => { std::append_str(&mut out, "ERR") }
+    }
+    return out
+}
+
+fn snip(ix: &mut Index, q: &str, doc: i32, field: &str, width: i32) -> bytes {
+    match kaolin::parse_str(ix, q) {
+        Ok(x) => { return kaolin::snippet(ix, &x, doc, field, width, "[", "]") }
+        Err(e) => { return b("ERR") }
+    }
+}
+
+fn test_offsets_terms() -> bool {
+    var ix = sample()
+    return eqs(&offsets_text(&mut ix, "fox dog", 0, "body"), "14,17,38,41")
+}
+
+fn test_offsets_phrase_and_excluded() -> bool {
+    var ix = sample()
+    return eqs(&offsets_text(&mut ix, "\"brown fox\" -lazy", 0, "body"), "8,13,14,17")
+}
+
+fn test_offsets_phrase_only_real_occurrences() -> bool {
+    var ix = sample()
+    return eqs(&offsets_text(&mut ix, "\"brown dog\"", 1, "body"), "24,29,30,33")
+}
+
+fn test_offsets_prefix_and_fuzzy() -> bool {
+    var ix = sample()
+    return eqs(&offsets_text(&mut ix, "qu*", 0, "title"), "4,9") && eqs(&offsets_text(&mut ix, "dgo~2", 0, "body"), "38,41")
+}
+
+fn test_offsets_field_restricted() -> bool {
+    var ix = sample()
+    return eqs(&offsets_text(&mut ix, "title:fox", 0, "body"), "") && eqs(&offsets_text(&mut ix, "title:fox", 0, "title"), "16,19")
+}
+
+fn test_offsets_stemmed_and_folded() -> bool {
+    var ix = sample()
+    return eqs(&offsets_text(&mut ix, "searches cafe", 2, "body"), "7,16") && eqs(&offsets_text(&mut ix, "cafe", 2, "title"), "0,5")
+}
+
+fn test_offsets_none_for_keyword_unstored_or_dead() -> bool {
+    var ix = sample()
+    let a = offsets_text(&mut ix, "tag:animals", 0, "tag")
+    let r = kaolin::delete_str(&mut ix, "d1")
+    let c = offsets_text(&mut ix, "fox", 0, "body")
+    var ix2 = kaolin::index_new(kaolin::analyzer_english())
+    let f = kaolin::add_text_field(&mut ix2, "body", 1.0, false)
+    add_body(&mut ix2, "x", "fox")
+    let d = offsets_text(&mut ix2, "fox", 0, "body")
+    return len(a) == 0 && len(c) == 0 && len(d) == 0
+}
+
+fn test_snippet_window() -> bool {
+    var ix = sample()
+    return eqs(&snip(&mut ix, "fox", 0, "body", 30), "...brown [fox] jumps over the lazy...")
+}
+
+fn test_snippet_several_matches() -> bool {
+    var ix = sample()
+    return eqs(&snip(&mut ix, "brown fox", 0, "body", 30), "...quick [brown] [fox] jumps over the...")
+}
+
+fn test_snippet_short_text_whole() -> bool {
+    var ix = sample()
+    return eqs(&snip(&mut ix, "dog", 1, "title", 100), "Lazy [dogs]")
+}
+
+fn test_snippet_no_match_starts_at_beginning() -> bool {
+    var ix = sample()
+    return eqs(&snip(&mut ix, "zebra", 0, "body", 20), "A quick brown fox...")
+}
+
+fn test_snippet_custom_tags() -> bool {
+    var ix = sample()
+    match kaolin::parse_str(&mut ix, "lazy") {
+        Ok(q) => {
+            let s = kaolin::snippet(&mut ix, &q, 1, "title", 50, "<b>", "</b>")
+            return eqs(&s, "<b>Lazy</b> dogs")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_snippet_newlines_become_spaces() -> bool {
+    var ix = sample()
+    add_doc(&mut ix, "nl", "", "line one\nline\ttwo\r\nend", "")
+    return eqs(&snip(&mut ix, "two", 6, "body", 100), "line one line [two]  end")
+}
+
+fn test_snippet_utf8_boundaries() -> bool {
+    var ix = sample()
+    add_doc(&mut ix, "u", "", "ééééééééééééééééééééé target ééééééééééééééééééééé", "")
+    let s = snip(&mut ix, "target", 6, "body", 20)
+    var t: bytes = seq_new()
+    std::append_bytes(&mut t, &s)
+    return is_utf8(t) && std::bytes_find_str(&s, "[target]", 0) >= 0
+}
+
+fn test_snippet_minimum_width() -> bool {
+    var ix = sample()
+    let s = snip(&mut ix, "dog", 0, "body", 1)
+    return std::bytes_find_str(&s, "[dog]", 0) >= 0 && len(s) < 30
+}
+
+fn test_snippet_bad_inputs_empty() -> bool {
+    var ix = sample()
+    let a = snip(&mut ix, "fox", 99, "body", 50)
+    let c = snip(&mut ix, "fox", 0, "tag", 50)
+    let d = snip(&mut ix, "fox", 0, "nofield", 50)
+    return len(a) == 0 && len(c) == 0 && len(d) == 0
+}
+
+fn test_snippet_match_cut_by_window_not_marked() -> bool {
+    var ix = sample()
+    add_doc(&mut ix, "w", "", "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk target", "")
+    let s = snip(&mut ix, "aaaa OR target", 6, "body", 20)
+    return eqs(&s, "[aaaa] bbbb cccc dddd...")
+}
+
+fn test_highlight_with_ngrams() -> bool {
+    var a = kaolin::analyzer_english()
+    a.ngram_min = 2
+    a.ngram_max = 6
+    var ix = kaolin::index_new(a)
+    let f = kaolin::add_text_field(&mut ix, "body", 1.0, true)
+    add_body(&mut ix, "x", "Searching engines")
+    return check(&mut ix, "sea", "x") && check(&mut ix, "engi", "x") && eqs(&offsets_text(&mut ix, "sear", 0, "body"), "0,9")
+}
+
+// ---------------------------------------------------------------------------
+// n-grams in an index
+// ---------------------------------------------------------------------------
+
+fn test_ngram_index_partial_words() -> bool {
+    var a = kaolin::analyzer_simple()
+    a.ngram_min = 2
+    a.ngram_max = 5
+    var ix = kaolin::index_new(a)
+    let f = kaolin::add_text_field(&mut ix, "body", 1.0, false)
+    add_body(&mut ix, "x", "kaolinite clay")
+    add_body(&mut ix, "y", "kayak")
+    return check(&mut ix, "ka", "x,y") && check(&mut ix, "kaol", "x") && check(&mut ix, "kaolinite", "x") && check(&mut ix, "kaolin", "")
+}
+
+fn test_ngram_field_length_counts_words() -> bool {
+    var a = kaolin::analyzer_simple()
+    a.ngram_min = 1
+    a.ngram_max = 3
+    var ix = kaolin::index_new(a)
+    let f = kaolin::add_text_field(&mut ix, "body", 1.0, false)
+    add_body(&mut ix, "x", "alpha beta gamma")
+    return kaolin::field_length(&ix, 0, "body") == 3
+}
+
+fn test_ngram_phrase_still_works() -> bool {
+    var a = kaolin::analyzer_english()
+    a.ngram_min = 2
+    a.ngram_max = 4
+    var ix = kaolin::index_new(a)
+    let f = kaolin::add_text_field(&mut ix, "body", 1.0, false)
+    add_body(&mut ix, "x", "quick brown fox")
+    return check(&mut ix, "\"brown fox\"", "x") && check(&mut ix, "\"fox brown\"", "") && check(&mut ix, "\"bro fo\"", "x")
+}
+
+// ---------------------------------------------------------------------------
+// Persistence
+// ---------------------------------------------------------------------------
+
+fn same(k: &str, w: &str) -> bool {
+    let x = b(k)
+    return std::bytes_eq_str(&x, w)
+}
+
+// Splits text on '|' into a list of strings.
+fn list(s: &str) -> [str] {
+    var out: [str] = seq_new()
+    let x = b(s)
+    var start = 0
+    for i in 0..len(x) + 1 {
+        if i == len(x) || x[i] == '|' {
+            let piece = std::clone_bytes(x[start:i])
+            push(out, to_str(piece))
+            start = i + 1
+        }
+    }
+    return out
+}
+
+fn store_kind(e: StoreError) -> str {
+    match e {
+        Io(c) => { return "Io" }
+        BadMagic => { return "BadMagic" }
+        UnsupportedVersion => { return "UnsupportedVersion" }
+        BadChecksum => { return "BadChecksum" }
+        Truncated => { return "Truncated" }
+        Corrupt => { return "Corrupt" }
+    }
+}
+
+fn load_kind(data: &[u8]) -> str {
+    match kaolin::load_bytes(data) {
+        Ok(ix) => { return "Ok" }
+        Err(e) => { return store_kind(e) }
+    }
+}
+
+// Rewrites the CRC trailer so a deliberately edited body passes the checksum.
+fn reseal(data: &mut bytes) {
+    let n = len(data)
+    if n < 4 {
+        return
+    }
+    let body = std::clone_bytes(data[0:n - 4])
+    let c = kaolin::crc32(&body)
+    data[n - 4] = (c % 256) as u8
+    data[n - 3] = ((c / 256) % 256) as u8
+    data[n - 2] = ((c / 65536) % 256) as u8
+    data[n - 1] = ((c / 16777216) % 256) as u8
+}
+
+fn test_save_starts_with_magic_and_version() -> bool {
+    var ix = sample()
+    let s = kaolin::save_bytes(&ix)
+    return std::bytes_starts_with_str(&s, "KAOLINIX") && s[8] == 1 && s[9] == 0 && s[10] == 0 && s[11] == 0
+}
+
+fn test_save_trailer_is_crc() -> bool {
+    var ix = sample()
+    let s = kaolin::save_bytes(&ix)
+    let n = len(s)
+    let body = std::clone_bytes(s[0:n - 4])
+    let c = kaolin::crc32(&body)
+    let got = s[n - 4] as i64 + s[n - 3] as i64 * 256 + s[n - 2] as i64 * 65536 + s[n - 1] as i64 * 16777216
+    return c == got
+}
+
+fn test_roundtrip_results_identical() -> bool {
+    var ix = sample()
+    let s = kaolin::save_bytes(&ix)
+    match kaolin::load_bytes(&s) {
+        Ok(back) => {
+            var b2 = back
+            let qs = list("fox|dog OR search|\"brown dog\"|qu*|fux~1|tag:computing|NOT dog|title:(quick OR lazy)")
+            for i in 0..len(qs) {
+                let r1 = ranked(&mut ix, &qs[i], 0, 10)
+                let r2 = ranked(&mut b2, &qs[i], 0, 10)
+                if !std::bytes_eq(&r1, &r2) {
+                    return false
+                }
+                if score_of(&mut ix, &qs[i], "d1") != score_of(&mut b2, &qs[i], "d1") {
+                    return false
+                }
+            }
+            return true
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_roundtrip_bytes_stable() -> bool {
+    var ix = sample()
+    let s = kaolin::save_bytes(&ix)
+    match kaolin::load_bytes(&s) {
+        Ok(back) => {
+            let s2 = kaolin::save_bytes(&back)
+            return std::bytes_eq(&s, &s2)
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_roundtrip_keeps_settings() -> bool {
+    var a = kaolin::analyzer_english()
+    a.ngram_min = 2
+    a.ngram_max = 3
+    a.min_token_bytes = 2
+    a.fold_accents = false
+    kaolin::set_stopwords(&mut a, "foo bar")
+    var ix = kaolin::index_new(a)
+    let f = kaolin::add_text_field(&mut ix, "body", 1.5, false)
+    let g = kaolin::add_keyword_field(&mut ix, "k", true)
+    ix.k1 = 1.6
+    ix.b = 0.3
+    ix.default_and = false
+    ix.max_expansions = 77
+    let s = kaolin::save_bytes(&ix)
+    match kaolin::load_bytes(&s) {
+        Ok(back) => {
+            let st = b("bar")
+            let nst = b("the")
+            return back.k1 == 1.6 && back.b == 0.3 && !back.default_and && back.max_expansions == 77 && back.analyzer.ngram_min == 2 && back.analyzer.ngram_max == 3 && back.analyzer.min_token_bytes == 2 && !back.analyzer.fold_accents && kaolin::is_stopword(&back.analyzer, &st) && !kaolin::is_stopword(&back.analyzer, &nst) && back.fields[0].boost == 1.5 && !back.fields[0].stored && back.fields[1].keyword && back.fields[1].stored
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_roundtrip_with_deletions() -> bool {
+    var ix = sample()
+    let r = kaolin::delete_str(&mut ix, "d2")
+    add_doc(&mut ix, "d1", "Replacement", "Fresh body text", "misc")
+    let s = kaolin::save_bytes(&ix)
+    match kaolin::load_bytes(&s) {
+        Ok(back) => {
+            var b2 = back
+            let st = kaolin::stats(&b2)
+            return st.docs == 5 && st.deleted == 2 && check(&mut b2, "dog", "") && check(&mut b2, "fresh", "d1") && kaolin::doc_number_str(&b2, "d1") == 6
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_roundtrip_then_add() -> bool {
+    var ix = sample()
+    let s = kaolin::save_bytes(&ix)
+    match kaolin::load_bytes(&s) {
+        Ok(back) => {
+            var b2 = back
+            add_doc(&mut b2, "d9", "Another fox", "A red fox", "animals")
+            return check(&mut b2, "fox", "d1,d9") && check(&mut b2, "tag:animals", "d1,d2,d9")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_roundtrip_empty_index() -> bool {
+    let ix = kaolin::index_new(kaolin::analyzer_simple())
+    let s = kaolin::save_bytes(&ix)
+    match kaolin::load_bytes(&s) {
+        Ok(back) => {
+            let st = kaolin::stats(&back)
+            return st.docs == 0 && st.fields == 0 && !back.analyzer.stem
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_load_empty_input() -> bool {
+    let e: bytes = seq_new()
+    return eqs(&b(&load_kind(&e)), "Truncated")
+}
+
+fn test_load_bad_magic() -> bool {
+    var ix = sample()
+    var s = kaolin::save_bytes(&ix)
+    s[0] = 'X'
+    let k = load_kind(&s)
+    let g = b("this is not an index at all, just some text")
+    let k2 = load_kind(&g)
+    return same(&k, "BadMagic") && same(&k2, "BadMagic")
+}
+
+fn test_load_unsupported_version() -> bool {
+    var ix = sample()
+    var s = kaolin::save_bytes(&ix)
+    s[8] = 2
+    let k = load_kind(&s)
+    return same(&k, "UnsupportedVersion")
+}
+
+fn test_load_bad_checksum() -> bool {
+    var ix = sample()
+    var s = kaolin::save_bytes(&ix)
+    let n = len(s)
+    s[n / 2] = s[n / 2] ^ 16
+    let k = load_kind(&s)
+    return same(&k, "BadChecksum")
+}
+
+fn test_load_every_truncation_fails_cleanly() -> bool {
+    var ix = sample()
+    let s = kaolin::save_bytes(&ix)
+    for n in 0..len(s) {
+        let part = std::clone_bytes(s[0:n])
+        match kaolin::load_bytes(&part) {
+            Ok(x) => { return false }
+            Err(e) => { }
+        }
+    }
+    return true
+}
+
+fn test_load_every_bit_flip_detected() -> bool {
+    var ix = sample()
+    let s = kaolin::save_bytes(&ix)
+    for i in 0..len(s) {
+        var t = std::clone_bytes(&s)
+        t[i] = t[i] ^ 1
+        match kaolin::load_bytes(&t) {
+            Ok(x) => { return false }
+            Err(e) => { }
+        }
+    }
+    return true
+}
+
+fn test_load_resealed_byte_edits_never_trap() -> bool {
+    // Every byte of the body changed to several values with a valid checksum:
+    // loading must either fail with a typed error or give a usable index.
+    var ix = sample()
+    let s = kaolin::save_bytes(&ix)
+    var vals: [u8] = seq_new()
+    push(vals, 0)
+    push(vals, 1)
+    push(vals, 127)
+    push(vals, 128)
+    push(vals, 255)
+    var loaded = 0
+    for i in 12..len(s) - 4 {
+        for v in 0..len(vals) {
+            var t = std::clone_bytes(&s)
+            t[i] = vals[v]
+            reseal(&mut t)
+            match kaolin::load_bytes(&t) {
+                Ok(x) => {
+                    var y = x
+                    let r = ranked(&mut y, "fox OR dog OR qu* OR fux~1 OR \"brown dog\"", 0, 10)
+                    let st = kaolin::stats(&y)
+                    loaded = loaded + 1
+                }
+                Err(e) => { }
+            }
+        }
+    }
+    return loaded > 0
+}
+
+fn test_load_resealed_truncations_never_trap() -> bool {
+    var ix = sample()
+    let s = kaolin::save_bytes(&ix)
+    for n in 12..len(s) - 4 {
+        var t = std::clone_bytes(s[0:n])
+        for k in 0..4 {
+            push(t, 0)
+        }
+        reseal(&mut t)
+        match kaolin::load_bytes(&t) {
+            Ok(x) => { return false }
+            Err(e) => { }
+        }
+    }
+    return true
+}
+
+fn test_load_random_garbage_with_header() -> bool {
+    var seed: i64 = 12345
+    for round in 0..300 {
+        var t = b("KAOLINIX")
+        push(t, 1)
+        push(t, 0)
+        push(t, 0)
+        push(t, 0)
+        let n = round * 3
+        for i in 0..n {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            push(t, ((seed / 65536) % 256) as u8)
+        }
+        for k in 0..4 {
+            push(t, 0)
+        }
+        reseal(&mut t)
+        match kaolin::load_bytes(&t) {
+            Ok(x) => { }
+            Err(e) => { }
+        }
+    }
+    return true
+}
+
+fn test_load_huge_counts_rejected() -> bool {
+    var t = b("KAOLINIX")
+    push(t, 1)
+    push(t, 0)
+    push(t, 0)
+    push(t, 0)
+    for i in 0..10 {
+        push(t, 255)
+    }
+    push(t, 1)
+    for k in 0..4 {
+        push(t, 0)
+    }
+    reseal(&mut t)
+    match kaolin::load_bytes(&t) {
+        Ok(x) => { return false }
+        Err(e) => { return true }
+    }
+}
+
+fn test_append_store_error() -> bool {
+    var a: bytes = seq_new()
+    kaolin::append_store_error(&mut a, StoreError::BadChecksum)
+    var c: bytes = seq_new()
+    kaolin::append_store_error(&mut c, StoreError::Io(2))
+    return eqs(&a, "checksum mismatch") && std::bytes_starts_with_str(&c, "input/output error")
+}
+
+// The directory the file tests write in: the environment variable
+// KAOLIN_TEST_DIR when set (read from /proc/self/environ), otherwise /tmp.
+fn scratch_dir() -> bytes {
+    match fs::read_all("/proc/self/environ") {
+        Ok(block) => {
+            var start = 0
+            for i in 0..len(block) {
+                if block[i] == 0 {
+                    if std::bytes_starts_with_str(block[start:i], "KAOLIN_TEST_DIR=") && i > start + 16 {
+                        return std::clone_bytes(block[start + 16:i])
+                    }
+                    start = i + 1
+                }
+            }
+        }
+        Err(e) => { }
+    }
+    return b("/tmp")
+}
+
+fn scratch_path(name: &str) -> bytes {
+    var p = scratch_dir()
+    std::append_str(&mut p, "/kaolin_test_")
+    std::append_str(&mut p, name)
+    return p
+}
+
+fn test_save_and_load_file() -> bool {
+    var ix = sample()
+    let p = scratch_path("roundtrip.kix")
+    match kaolin::save(&ix, &p) {
+        Ok(x) => { }
+        Err(e) => { return false }
+    }
+    match kaolin::load(&p) {
+        Ok(back) => {
+            var b2 = back
+            let r = fs::remove_bytes(&p)
+            return check(&mut b2, "\"brown fox\"", "d1") && kaolin::doc_count(&b2) == 6
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_save_overwrites() -> bool {
+    var ix = sample()
+    let p = scratch_path("overwrite.kix")
+    let r1 = kaolin::save(&ix, &p)
+    let d = kaolin::delete_str(&mut ix, "d1")
+    let r2 = kaolin::save(&ix, &p)
+    match kaolin::load(&p) {
+        Ok(back) => {
+            let r = fs::remove_bytes(&p)
+            return kaolin::doc_count(&back) == 5
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_load_missing_file_is_io() -> bool {
+    let p = b("/nonexistent-dir-kaolin/x.kix")
+    match kaolin::load(&p) {
+        Ok(x) => { return false }
+        Err(e) => {
+            match e {
+                Io(c) => { return true }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+fn test_save_to_missing_dir_is_io() -> bool {
+    var ix = sample()
+    let p = b("/nonexistent-dir-kaolin/x.kix")
+    match kaolin::save(&ix, &p) {
+        Ok(x) => { return false }
+        Err(e) => {
+            match e {
+                Io(c) => { return true }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Larger checks
+// ---------------------------------------------------------------------------
+
+// Deterministic pseudo-random documents over a small vocabulary.
+fn random_index(seed0: i64, ndocs: i32) -> Index {
+    var ix = kaolin::index_new(kaolin::analyzer_simple())
+    let f = kaolin::add_text_field(&mut ix, "body", 1.0, true)
+    let words = list("ant|bee|cat|dog|eel|fox|gnu|hen")
+    var seed = seed0
+    for d in 0..ndocs {
+        var t: bytes = seq_new()
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let n = (seed / 65536) % 12 + 1
+        for k in 0..n {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            if k > 0 {
+                push(t, ' ')
+            }
+            std::append_str(&mut t, &words[((seed / 65536) % 8) as i32])
+        }
+        var id = b("r")
+        std::append_i64_decimal(&mut id, d as i64)
+        var doc = kaolin::doc_new_bytes(&id)
+        kaolin::doc_add_bytes(&mut doc, "body", &t)
+        let r = kaolin::add(&mut ix, &doc)
+    }
+    return ix
+}
+
+// Brute force: does stored text contain the word sequence a b (adjacent)?
+fn has_pair(text: &[u8], a: &str, c: &str) -> bool {
+    var pat = b(a)
+    push(pat, ' ')
+    std::append_str(&mut pat, c)
+    var padded = b(" ")
+    std::append_bytes(&mut padded, text)
+    push(padded, ' ')
+    var p2 = b(" ")
+    std::append_bytes(&mut p2, &pat)
+    push(p2, ' ')
+    return std::bytes_find(&padded, &p2, 0) >= 0
+}
+
+fn has_word(text: &[u8], a: &str) -> bool {
+    var padded = b(" ")
+    std::append_bytes(&mut padded, text)
+    push(padded, ' ')
+    var p2 = b(" ")
+    std::append_str(&mut p2, a)
+    push(p2, ' ')
+    return std::bytes_find(&padded, &p2, 0) >= 0
+}
+
+fn test_brute_force_phrases_and_booleans() -> bool {
+    var ix = random_index(7, 300)
+    let words = list("ant|bee|cat|dog|eel|fox|gnu|hen")
+    for i in 0..8 {
+        for j in 0..8 {
+            var q = b("\"")
+            std::append_str(&mut q, &words[i])
+            push(q, ' ')
+            std::append_str(&mut q, &words[j])
+            push(q, '"')
+            var q2 = b(&words[i])
+            std::append_str(&mut q2, " -")
+            std::append_str(&mut q2, &words[j])
+            match kaolin::parse(&mut ix, &q) {
+                Ok(x) => {
+                    let r = kaolin::search(&mut ix, &x, 0, 0)
+                    var want = 0
+                    var m = 0
+                    for d in 0..300 {
+                        let t = kaolin::stored(&ix, d, "body")
+                        if has_pair(&t, &words[i], &words[j]) {
+                            if m >= len(r.matches) || r.matches[m] != d {
+                                return false
+                            }
+                            m = m + 1
+                        }
+                    }
+                    if m != len(r.matches) {
+                        return false
+                    }
+                }
+                Err(e) => { return false }
+            }
+            match kaolin::parse(&mut ix, &q2) {
+                Ok(x) => {
+                    let r = kaolin::search(&mut ix, &x, 0, 0)
+                    var m = 0
+                    for d in 0..300 {
+                        let t = kaolin::stored(&ix, d, "body")
+                        if has_word(&t, &words[i]) && !has_word(&t, &words[j]) {
+                            if m >= len(r.matches) || r.matches[m] != d {
+                                return false
+                            }
+                            m = m + 1
+                        }
+                    }
+                    if m != len(r.matches) {
+                        return false
+                    }
+                }
+                Err(e) => { return false }
+            }
+        }
+    }
+    return true
+}
+
+fn test_random_updates_match_fresh_build() -> bool {
+    // Updating every other document then compacting gives the same results
+    // as building the final collection directly.
+    var a = random_index(3, 200)
+    var fresh = random_index(3, 200)
+    for d in 0..100 {
+        var id = b("r")
+        std::append_i64_decimal(&mut id, (d * 2) as i64)
+        let t = kaolin::stored(&a, kaolin::doc_number(&a, &id), "body")
+        var doc = kaolin::doc_new_bytes(&id)
+        kaolin::doc_add_bytes(&mut doc, "body", &t)
+        let r = kaolin::add(&mut a, &doc)
+    }
+    kaolin::compact(&mut a)
+    let qs = list("ant|bee cat|\"dog eel\"|fox OR gnu|-hen|h*")
+    for i in 0..len(qs) {
+        match kaolin::search_str(&mut a, &qs[i], 0, 0) {
+            Ok(r1) => {
+                match kaolin::search_str(&mut fresh, &qs[i], 0, 0) {
+                    Ok(r2) => {
+                        if r1.total != r2.total {
+                            return false
+                        }
+                    }
+                    Err(e) => { return false }
+                }
+            }
+            Err(e) => { return false }
+        }
+    }
+    return true
+}
+
+fn test_hostile_queries_never_trap() -> bool {
+    var ix = sample()
+    let qs = list("\"|\"\"|((((|))))|+|-|~|*|**|a**|a~~|title:title:fox|tag:|tag:*|\"the a an\"|NOT NOT|AND OR NOT|+(-fox)|-(-fox)|fox~2~|\0|f\0x|東*|é~2|title:\"\"|tag:\"\"|(\"a\" OR \"b\")")
+    for i in 0..len(qs) {
+        match kaolin::search_str(&mut ix, &qs[i], 0, 10) {
+            Ok(r) => { }
+            Err(e) => { }
+        }
+    }
+    var bad: bytes = seq_new()
+    push(bad, 255)
+    push(bad, 'f')
+    push(bad, 192)
+    match kaolin::parse(&mut ix, &bad) {
+        Ok(q) => {
+            let r = kaolin::search(&mut ix, &q, 0, 10)
+        }
+        Err(e) => { }
+    }
+    return true
+}
+
+fn test_random_query_bytes_never_trap() -> bool {
+    var ix = sample()
+    let alphabet = b("fox dog \"()*~+-:AND OR NOT title tag 1 2 qu")
+    var seed: i64 = 99
+    for round in 0..2000 {
+        var q: bytes = seq_new()
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let n = (seed / 65536) % 24
+        for i in 0..n {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            push(q, alphabet[((seed / 65536) % len(alphabet) as i64) as i32])
+        }
+        match kaolin::parse(&mut ix, &q) {
+            Ok(x) => {
+                let r = kaolin::search(&mut ix, &x, 0, 5)
+                let o = kaolin::match_offsets(&mut ix, &x, 0, "body")
+            }
+            Err(e) => { }
+        }
+    }
+    return true
+}
+
+fn test_large_document() -> bool {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    let f = kaolin::add_text_field(&mut ix, "body", 1.0, false)
+    var t: bytes = seq_new()
+    for i in 0..20000 {
+        std::append_str(&mut t, "alpha beta ")
+    }
+    std::append_str(&mut t, "omega")
+    var d = kaolin::doc_new("big")
+    kaolin::doc_add_bytes(&mut d, "body", &t)
+    let r = kaolin::add(&mut ix, &d)
+    return check(&mut ix, "\"beta omega\"", "big") && kaolin::field_length(&ix, 0, "body") == 40001
+}
+
+// Plain full-matrix Levenshtein over bytes, for checking the banded one.
+fn lev_full(a: &[u8], c: &[u8]) -> i32 {
+    var prev: [i32] = seq_new()
+    var cur: [i32] = seq_new()
+    for j in 0..len(c) + 1 {
+        push(prev, j)
+        push(cur, 0)
+    }
+    for i in 1..len(a) + 1 {
+        cur[0] = i
+        for j in 1..len(c) + 1 {
+            var v = prev[j - 1]
+            if a[i - 1] != c[j - 1] {
+                v = v + 1
+            }
+            if prev[j] + 1 < v {
+                v = prev[j] + 1
+            }
+            if cur[j - 1] + 1 < v {
+                v = cur[j - 1] + 1
+            }
+            cur[j] = v
+        }
+        for j in 0..len(c) + 1 {
+            prev[j] = cur[j]
+        }
+    }
+    return prev[len(c)]
+}
+
+fn test_levenshtein_matches_full_matrix() -> bool {
+    var seed: i64 = 4242
+    for round in 0..3000 {
+        var a: bytes = seq_new()
+        var c: bytes = seq_new()
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let na = (seed / 65536) % 9
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let nc = (seed / 65536) % 9
+        for i in 0..na {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            push(a, ('a' as i64 + (seed / 65536) % 3) as u8)
+        }
+        for i in 0..nc {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            push(c, ('a' as i64 + (seed / 65536) % 3) as u8)
+        }
+        let full = lev_full(&a, &c)
+        for m in 0..5 {
+            var want = full
+            if full > m {
+                want = m + 1
+            }
+            if kaolin::levenshtein(&a, &c, m) != want {
+                return false
+            }
+        }
+        if kaolin::levenshtein(&a, &c, 2147483647) != full {
+            return false
+        }
+    }
+    return true
+}

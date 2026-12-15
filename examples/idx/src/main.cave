@@ -1,0 +1,221 @@
+// idx: build a search index from a list of files, then query it.
+//
+//   idx build LIST INDEX      index every file named in LIST (one path per
+//                             line) and save the index to INDEX
+//   idx search INDEX QUERY    print the ten best matches with a snippet
+//   idx stats INDEX           print the index statistics
+//
+// Each file becomes one document whose id is its path. The first line is
+// the `title` field (boost 2), the rest the `body` field, and the keyword
+// field `ext` holds the file name's extension, which the search command
+// counts as facets.
+use kaolin::Index
+use kaolin::Doc
+use std::Result
+
+fn usage() -> i32 {
+    print("usage: idx build LIST INDEX | idx search INDEX QUERY | idx stats INDEX")
+    return 2
+}
+
+fn arg(i: i32) -> bytes {
+    var a: bytes = seq_new()
+    let ok = args::get(i, &mut a)
+    return a
+}
+
+fn schema() -> Index {
+    var ix = kaolin::index_new(kaolin::analyzer_english())
+    let t = kaolin::add_text_field(&mut ix, "title", 2.0, true)
+    let b = kaolin::add_text_field(&mut ix, "body", 1.0, true)
+    let e = kaolin::add_keyword_field(&mut ix, "ext", true)
+    return ix
+}
+
+// The extension of the last path component without the dot, or "none".
+fn extension(path: &[u8]) -> bytes {
+    var dot = -1
+    for i in 0..len(path) {
+        if path[i] == '/' {
+            dot = -1
+        } else if path[i] == '.' {
+            dot = i
+        }
+    }
+    if dot <= 0 || dot + 1 >= len(path) || path[dot - 1] == '/' {
+        return std::bytes_from_str("none")
+    }
+    return std::clone_bytes(path[dot + 1:])
+}
+
+fn file_doc(path: &[u8], data: &[u8]) -> Doc {
+    var nl = len(data)
+    for i in 0..len(data) {
+        if data[i] == '\n' {
+            nl = i
+            break
+        }
+    }
+    var d = kaolin::doc_new_bytes(path)
+    kaolin::doc_add_bytes(&mut d, "title", data[0:nl])
+    if nl < len(data) {
+        kaolin::doc_add_bytes(&mut d, "body", data[nl + 1:])
+    }
+    let ext = extension(path)
+    kaolin::doc_add_bytes(&mut d, "ext", &ext)
+    return d
+}
+
+fn build(list_path: &bytes, out: &bytes) -> i32 {
+    var list: bytes = seq_new()
+    match fs::read_all_bytes(list_path) {
+        Ok(d) => { list = d }
+        Err(e) => {
+            print("cannot read the list file")
+            return 1
+        }
+    }
+    var ix = schema()
+    var start = 0
+    var skipped = 0
+    for i in 0..len(list) + 1 {
+        if i < len(list) && list[i] != '\n' {
+            continue
+        }
+        var path: bytes = seq_new()
+        std::append_byte_slice(&mut path, list[start:i])
+        start = i + 1
+        if len(path) == 0 {
+            continue
+        }
+        match fs::read_all_bytes(&path) {
+            Ok(data) => {
+                let d = file_doc(&path, &data)
+                match kaolin::add(&mut ix, &d) {
+                    Ok(n) => { }
+                    Err(e) => { skipped = skipped + 1 }
+                }
+            }
+            Err(e) => { skipped = skipped + 1 }
+        }
+    }
+    match kaolin::save(&ix, out) {
+        Ok(x) => { }
+        Err(e) => {
+            var m = std::bytes_from_str("cannot save: ")
+            kaolin::append_store_error(&mut m, e)
+            print(&m)
+            return 1
+        }
+    }
+    var m = std::bytes_from_str("indexed ")
+    std::append_i64_decimal(&mut m, kaolin::doc_count(&ix) as i64)
+    std::append_str(&mut m, " files, skipped ")
+    std::append_i64_decimal(&mut m, skipped as i64)
+    print(&m)
+    return 0
+}
+
+fn open(path: &bytes) -> Result<Index, i32> {
+    match kaolin::load(path) {
+        Ok(ix) => { return Result::Ok(ix) }
+        Err(e) => {
+            var m = std::bytes_from_str("cannot load the index: ")
+            kaolin::append_store_error(&mut m, e)
+            print(&m)
+            return Result::Err(1)
+        }
+    }
+}
+
+fn search(index_path: &bytes, query: &bytes) -> i32 {
+    var ix = schema()
+    match open(index_path) {
+        Ok(x) => { ix = x }
+        Err(c) => { return c }
+    }
+    match kaolin::parse(&mut ix, query) {
+        Ok(q) => {
+            let r = kaolin::search(&mut ix, &q, 0, 10)
+            var m: bytes = seq_new()
+            std::append_i64_decimal(&mut m, r.total as i64)
+            std::append_str(&mut m, " matching files")
+            print(&m)
+            for i in 0..len(r.docs) {
+                let doc = r.docs[i]
+                var line: bytes = seq_new()
+                std::append_f64(&mut line, r.scores[i])
+                std::append_str(&mut line, "  ")
+                let id = kaolin::doc_id(&ix, doc)
+                std::append_bytes(&mut line, &id)
+                print(&line)
+                var sn = std::bytes_from_str("    ")
+                let s = kaolin::snippet(&mut ix, &q, doc, "body", 100, "[", "]")
+                std::append_bytes(&mut sn, &s)
+                print(&sn)
+            }
+            let fc = kaolin::facets(&ix, &r, "ext", 8)
+            if len(fc.values) > 0 {
+                var f = std::bytes_from_str("by extension:")
+                for i in 0..len(fc.values) {
+                    push(f, ' ')
+                    std::append_bytes(&mut f, &fc.values[i])
+                    push(f, '=')
+                    std::append_i64_decimal(&mut f, fc.counts[i])
+                }
+                print(&f)
+            }
+            return 0
+        }
+        Err(e) => {
+            var m = std::bytes_from_str("bad query: ")
+            kaolin::append_parse_error(&mut m, e)
+            print(&m)
+            return 1
+        }
+    }
+}
+
+fn stats(index_path: &bytes) -> i32 {
+    var ix = schema()
+    match open(index_path) {
+        Ok(x) => { ix = x }
+        Err(c) => { return c }
+    }
+    let st = kaolin::stats(&ix)
+    var m = std::bytes_from_str("documents ")
+    std::append_i64_decimal(&mut m, st.docs as i64)
+    std::append_str(&mut m, ", deleted ")
+    std::append_i64_decimal(&mut m, st.deleted as i64)
+    std::append_str(&mut m, ", fields ")
+    std::append_i64_decimal(&mut m, st.fields as i64)
+    std::append_str(&mut m, ", terms ")
+    std::append_i64_decimal(&mut m, st.terms as i64)
+    std::append_str(&mut m, ", postings ")
+    std::append_i64_decimal(&mut m, st.postings_bytes)
+    std::append_str(&mut m, " bytes, stored ")
+    std::append_i64_decimal(&mut m, st.stored_bytes)
+    std::append_str(&mut m, " bytes")
+    print(&m)
+    return 0
+}
+
+fn main() -> i32 {
+    let cmd = arg(1)
+    let n = args::count()
+    if std::bytes_eq_str(&cmd, "build") && n == 4 {
+        let a = arg(2)
+        let c = arg(3)
+        return build(&a, &c)
+    }
+    if std::bytes_eq_str(&cmd, "search") && n == 4 {
+        let a = arg(2)
+        let c = arg(3)
+        return search(&a, &c)
+    }
+    if std::bytes_eq_str(&cmd, "stats") && n == 3 {
+        let a = arg(2)
+        return stats(&a)
+    }
+    return usage()
+}

@@ -1,0 +1,4121 @@
+// Kaolin — full-text search for Cave.
+//
+// Kaolin keeps an inverted index in memory and can save it to one file.
+//
+//   - Analysis turns text into terms: a tokenizer that splits on ASCII
+//     punctuation and on common Unicode punctuation while keeping UTF-8
+//     letters, a small case fold (ASCII, Latin-1, Latin Extended-A, basic
+//     Greek and Cyrillic), optional accent stripping for Latin letters, a
+//     replaceable stopword list, the Snowball English (Porter2) stemmer and
+//     optional edge n-grams for search-as-you-type.
+//   - An `Index` holds documents with an id and named fields. Text fields
+//     are analyzed and keep positions; keyword fields hold whole values for
+//     exact filters and facet counts. Postings are delta- and
+//     varint-compressed. Adding a document whose id exists replaces it;
+//     deleting leaves a tombstone until `compact`.
+//   - Queries are parsed from a small language: terms, "exact phrases",
+//     prefix*, field:term, AND/OR/NOT, +required, -excluded, parentheses and
+//     fuzzy term~1. Results are ranked with BM25 (k1 and b configurable,
+//     per-field boosts), with paging, facet counts, match offsets and
+//     snippets.
+//   - `save` and `load` write and read a versioned file checked with
+//     CRC-32. Loading never traps on damaged input.
+//
+//     var ix = kaolin::index_new(kaolin::analyzer_english())
+//     let title = kaolin::add_text_field(&mut ix, "title", 2.0, true)
+//     let body = kaolin::add_text_field(&mut ix, "body", 1.0, true)
+//     var d = kaolin::doc_new("a1")
+//     kaolin::doc_add(&mut d, "title", "Stemming words")
+//     kaolin::doc_add(&mut d, "body", "Searching for stemmed words")
+//     let r = kaolin::add(&mut ix, &d)
+//     match kaolin::search_str(&mut ix, "stem*", 0, 10) {
+//         Ok(res) => { ... res.docs, res.scores, kaolin::doc_id(&ix, res.docs[0]) ... }
+//         Err(e) => { ... e.kind, e.offset ... }
+//     }
+
+use std::Option
+use std::Result
+use std::Map
+use std::ByteMap
+
+// ---------------------------------------------------------------------------
+// UTF-8
+// ---------------------------------------------------------------------------
+
+// Decode the UTF-8 sequence starting at b[i]. Returns `cp * 8 + length`.
+// An invalid, overlong, surrogate or truncated sequence gives code point -1
+// with length 1 (the value -7).
+fn dec(b: &[u8], i: i32) -> i32 {
+    let n = len(b)
+    let c0 = b[i] as i32
+    if c0 < 128 {
+        return c0 * 8 + 1
+    }
+    if c0 < 194 || c0 > 244 {
+        return -7
+    }
+    if c0 < 224 {
+        if i + 1 >= n {
+            return -7
+        }
+        let c1 = b[i + 1] as i32
+        if (c1 & 192) != 128 {
+            return -7
+        }
+        return (((c0 & 31) << 6) | (c1 & 63)) * 8 + 2
+    }
+    if c0 < 240 {
+        if i + 2 >= n {
+            return -7
+        }
+        let c1 = b[i + 1] as i32
+        let c2 = b[i + 2] as i32
+        if (c1 & 192) != 128 || (c2 & 192) != 128 {
+            return -7
+        }
+        if c0 == 224 && c1 < 160 {
+            return -7
+        }
+        if c0 == 237 && c1 >= 160 {
+            return -7
+        }
+        return (((c0 & 15) << 12) | ((c1 & 63) << 6) | (c2 & 63)) * 8 + 3
+    }
+    if i + 3 >= n {
+        return -7
+    }
+    let c1 = b[i + 1] as i32
+    let c2 = b[i + 2] as i32
+    let c3 = b[i + 3] as i32
+    if (c1 & 192) != 128 || (c2 & 192) != 128 || (c3 & 192) != 128 {
+        return -7
+    }
+    if c0 == 240 && c1 < 144 {
+        return -7
+    }
+    if c0 == 244 && c1 >= 144 {
+        return -7
+    }
+    return (((c0 & 7) << 18) | ((c1 & 63) << 12) | ((c2 & 63) << 6) | (c3 & 63)) * 8 + 4
+}
+
+// Append the UTF-8 encoding of a code point (0 to 1114111).
+fn put_cp(out: &mut bytes, cp: i32) {
+    if cp < 128 {
+        push(out, cp as u8)
+        return
+    }
+    if cp < 2048 {
+        push(out, (192 | (cp >> 6)) as u8)
+        push(out, (128 | (cp & 63)) as u8)
+        return
+    }
+    if cp < 65536 {
+        push(out, (224 | (cp >> 12)) as u8)
+        push(out, (128 | ((cp >> 6) & 63)) as u8)
+        push(out, (128 | (cp & 63)) as u8)
+        return
+    }
+    push(out, (240 | (cp >> 18)) as u8)
+    push(out, (128 | ((cp >> 12) & 63)) as u8)
+    push(out, (128 | ((cp >> 6) & 63)) as u8)
+    push(out, (128 | (cp & 63)) as u8)
+}
+
+// Decode a whole buffer into code points. Returns false (and leaves `out`
+// partly filled) when the buffer is not valid UTF-8.
+fn decode_all(b: &[u8], out: &mut [i32]) -> bool {
+    var i = 0
+    let n = len(b)
+    while i < n {
+        let v = dec(b, i)
+        let cp = v >> 3
+        if cp < 0 {
+            return false
+        }
+        push(out, cp)
+        i = i + (v & 7)
+    }
+    return true
+}
+
+fn clear_bytes(b: &mut bytes) {
+    let n = len(b)
+    if n > 0 {
+        let ok = std::discard_prefix(b, n)
+    }
+}
+
+fn clear_i32(v: &mut [i32]) {
+    while len(v) > 0 {
+        let x = pop(v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Characters: word characters, case folding, accent stripping
+// ---------------------------------------------------------------------------
+
+// Whether a code point is part of a word. ASCII letters and digits are;
+// other ASCII is not. Above ASCII every code point is a word character
+// except Latin-1 punctuation and symbols (U+0080-U+00BF but for the letters
+// U+00AA, U+00B5 and U+00BA, and U+00D7, U+00F7), U+2000-U+2BFF
+// (punctuation, symbols, arrows, box drawing), U+2E00-U+2E7F,
+// U+3000-U+303F, U+FE10-U+FE1F, U+FE30-U+FE4F, U+FEFF, the fullwidth ASCII
+// punctuation, and U+1F000-U+1FAFF (emoji). -1 (invalid UTF-8) is not.
+fn is_word_cp(cp: i32) -> bool {
+    if cp < 128 {
+        if cp >= 'a' && cp <= 'z' {
+            return true
+        }
+        if cp >= 'A' && cp <= 'Z' {
+            return true
+        }
+        return cp >= '0' && cp <= '9'
+    }
+    if cp <= 191 {
+        return cp == 170 || cp == 181 || cp == 186
+    }
+    if cp == 215 || cp == 247 {
+        return false
+    }
+    if cp < 8192 {
+        return true
+    }
+    if cp <= 11263 {
+        return false
+    }
+    if cp >= 11776 && cp <= 11903 {
+        return false
+    }
+    if cp >= 12288 && cp <= 12351 {
+        return false
+    }
+    if cp >= 65040 && cp <= 65055 {
+        return false
+    }
+    if cp >= 65072 && cp <= 65103 {
+        return false
+    }
+    if cp == 65279 {
+        return false
+    }
+    if cp >= 65280 && cp <= 65295 {
+        return false
+    }
+    if cp >= 65306 && cp <= 65312 {
+        return false
+    }
+    if cp >= 65339 && cp <= 65344 {
+        return false
+    }
+    if cp >= 65371 && cp <= 65381 {
+        return false
+    }
+    if cp >= 126976 && cp <= 129791 {
+        return false
+    }
+    return true
+}
+
+/// Lowercase one code point: ASCII, Latin-1 (and U+00B5 to Greek mu), Latin Extended-A (U+0130 to `i`, U+017F to `s`), basic Greek (final sigma to sigma) and basic Cyrillic. Other code points are returned unchanged.
+pub fn fold_cp(cp: i32) -> i32 {
+    if cp < 128 {
+        if cp >= 'A' && cp <= 'Z' {
+            return cp + 32
+        }
+        return cp
+    }
+    if cp < 192 {
+        if cp == 181 {
+            return 956
+        }
+        return cp
+    }
+    if cp <= 222 {
+        if cp == 215 {
+            return cp
+        }
+        return cp + 32
+    }
+    if cp < 256 {
+        return cp
+    }
+    if cp < 384 {
+        if cp == 304 {
+            return 105
+        }
+        if cp == 376 {
+            return 255
+        }
+        if cp == 383 {
+            return 115
+        }
+        if (cp <= 311) || (cp >= 330 && cp <= 375) {
+            if (cp & 1) == 0 {
+                return cp + 1
+            }
+            return cp
+        }
+        if (cp >= 313 && cp <= 328) || (cp >= 377 && cp <= 382) {
+            if (cp & 1) == 1 {
+                return cp + 1
+            }
+            return cp
+        }
+        return cp
+    }
+    if cp >= 902 && cp <= 1071 {
+        if cp == 902 {
+            return 940
+        }
+        if cp >= 904 && cp <= 906 {
+            return cp + 37
+        }
+        if cp == 908 {
+            return 972
+        }
+        if cp == 910 || cp == 911 {
+            return cp + 63
+        }
+        if cp >= 913 && cp <= 939 && cp != 930 {
+            return cp + 32
+        }
+        if cp == 962 {
+            return 963
+        }
+        if cp >= 1024 && cp <= 1039 {
+            return cp + 80
+        }
+        if cp >= 1040 {
+            return cp + 32
+        }
+    }
+    return cp
+}
+
+// The base letters of U+00E0 to U+017F, lowercase. `*` marks a letter that
+// becomes two (æ ae, þ th, ĳ ij, œ oe) and `?` a code point that is not a
+// letter (÷).
+fn accent_table() -> bytes {
+    let t = "aaaaaa*ceeeeiiiidnooooo?ouuuuy*yaaaaaaccccccccddddeeeeeeeeeegggggggghhhhiiiiiiiiii**jjkkkllllllllllnnnnnnnnnoooooo**rrrrrrssssssssttttttuuuuuuuuuuuuwwyyyzzzzzzs"
+    return std::bytes_from_str(&t)
+}
+
+fn push_case(out: &mut bytes, c: u8, upper: bool) {
+    if upper && c >= 'a' && c <= 'z' {
+        push(out, c - 32)
+    } else {
+        push(out, c)
+    }
+}
+
+// Append `cp` with its accent removed: a Latin letter of U+00C0 to U+017F
+// becomes its ASCII base letter (two letters for ß æ þ ĳ œ), keeping its
+// case. Other code points are appended unchanged.
+fn strip_cp(tbl: &[u8], cp: i32, out: &mut bytes) {
+    if cp < 192 || cp >= 384 {
+        put_cp(out, cp)
+        return
+    }
+    if cp == 304 {
+        push(out, 'I')
+        return
+    }
+    if cp == 383 {
+        push(out, 's')
+        return
+    }
+    let lc = fold_cp(cp)
+    let upper = lc != cp
+    if lc == 223 {
+        push_case(out, 's', upper)
+        push_case(out, 's', upper)
+        return
+    }
+    if lc < 224 || lc >= 384 {
+        put_cp(out, cp)
+        return
+    }
+    let c = tbl[lc - 224]
+    if c == '?' {
+        put_cp(out, cp)
+        return
+    }
+    if c == '*' {
+        if lc == 230 {
+            push_case(out, 'a', upper)
+            push_case(out, 'e', upper)
+        } else if lc == 254 {
+            push_case(out, 't', upper)
+            push_case(out, 'h', upper)
+        } else if lc == 307 {
+            push_case(out, 'i', upper)
+            push_case(out, 'j', upper)
+        } else {
+            push_case(out, 'o', upper)
+            push_case(out, 'e', upper)
+        }
+        return
+    }
+    push_case(out, c, upper)
+}
+
+/// Lowercase text with `fold_cp`. Invalid UTF-8 bytes are copied unchanged.
+pub fn fold_case(text: &[u8]) -> bytes {
+    var out: bytes = seq_new()
+    var i = 0
+    let n = len(text)
+    while i < n {
+        let v = dec(text, i)
+        let cp = v >> 3
+        if cp < 0 {
+            push(out, text[i])
+        } else {
+            put_cp(&mut out, fold_cp(cp))
+        }
+        i = i + (v & 7)
+    }
+    return out
+}
+
+/// Remove accents from the Latin letters U+00C0 to U+017F (`é` to `e`, `Ł` to `L`, `ß` to `ss`, `æ` to `ae`, `þ` to `th`, `œ` to `oe`), keeping case. Everything else, invalid UTF-8 included, is copied unchanged.
+pub fn strip_accents(text: &[u8]) -> bytes {
+    let tbl = accent_table()
+    var out: bytes = seq_new()
+    var i = 0
+    let n = len(text)
+    while i < n {
+        let v = dec(text, i)
+        let cp = v >> 3
+        if cp < 0 {
+            push(out, text[i])
+        } else {
+            strip_cp(&tbl, cp, &mut out)
+        }
+        i = i + (v & 7)
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Snowball English (Porter2) stemmer
+// ---------------------------------------------------------------------------
+//
+// A transcription of `algorithms/english.sbl` of Snowball 3.1.1. The word is
+// held as code points, so R1, R2 and the "short syllable" tests count
+// characters, as libstemmer's UTF-8 stemmer does. Only `a e i o u y` are
+// vowels; any other character, non-ASCII ones included, is a non-vowel.
+
+/// Scratch state for the Snowball English stemmer. Reuse one for many words.
+pub struct Stemmer {
+    w: [i32],
+    p1: i32,
+    p2: i32,
+    yfound: bool,
+}
+
+/// A new stemmer.
+pub fn stemmer_new() -> Stemmer {
+    return Stemmer { w: seq_new(), p1: 0, p2: 0, yfound: false }
+}
+
+fn sv(c: i32) -> bool {
+    return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y'
+}
+
+fn sv_wxy(c: i32) -> bool {
+    return sv(c) || c == 'w' || c == 'x' || c == 'Y'
+}
+
+fn valid_li(c: i32) -> bool {
+    return c == 'c' || c == 'd' || c == 'e' || c == 'g' || c == 'h' || c == 'k' || c == 'm' || c == 'n' || c == 'r' || c == 't'
+}
+
+// Whether w[at..at + len(s)] is `s`.
+fn seg(st: &Stemmer, at: i32, s: &str) -> bool {
+    let m = len(s)
+    if at < 0 || at + m > len(st.w) {
+        return false
+    }
+    for i in 0..m {
+        if st.w[at + i] != (s[i] as i32) {
+            return false
+        }
+    }
+    return true
+}
+
+fn ends(st: &Stemmer, s: &str) -> bool {
+    return seg(st, len(st.w) - len(s), s)
+}
+
+fn word_is(st: &Stemmer, s: &str) -> bool {
+    return len(st.w) == len(s) && seg(st, 0, s)
+}
+
+fn cut(st: &mut Stemmer, k: i32) {
+    while len(st.w) > k {
+        let x = pop(st.w)
+    }
+}
+
+fn put(st: &mut Stemmer, k: i32, s: &str) {
+    cut(st, k)
+    for i in 0..len(s) {
+        push(st.w, s[i] as i32)
+    }
+}
+
+// If the word ends with `suf`, replace it by `rep` when it starts at or
+// after `region`, and return true (the longest-match rule: a shorter
+// suffix is then not tried).
+fn sfx(st: &mut Stemmer, suf: &str, rep: &str, region: i32) -> bool {
+    if !ends(st, suf) {
+        return false
+    }
+    let s = len(st.w) - len(suf)
+    if s >= region {
+        put(st, s, rep)
+    }
+    return true
+}
+
+fn exception1(st: &mut Stemmer) -> bool {
+    let n = len(st.w)
+    if n < 3 || n > 6 {
+        return false
+    }
+    if word_is(st, "skis") {
+        put(st, 0, "ski")
+        return true
+    }
+    if word_is(st, "skies") {
+        put(st, 0, "sky")
+        return true
+    }
+    if word_is(st, "idly") {
+        put(st, 0, "idl")
+        return true
+    }
+    if word_is(st, "gently") {
+        put(st, 0, "gentl")
+        return true
+    }
+    if word_is(st, "ugly") {
+        put(st, 0, "ugli")
+        return true
+    }
+    if word_is(st, "early") {
+        put(st, 0, "earli")
+        return true
+    }
+    if word_is(st, "only") {
+        put(st, 0, "onli")
+        return true
+    }
+    if word_is(st, "singly") {
+        put(st, 0, "singl")
+        return true
+    }
+    if word_is(st, "sky") || word_is(st, "news") || word_is(st, "howe") {
+        return true
+    }
+    if word_is(st, "atlas") || word_is(st, "cosmos") || word_is(st, "bias") || word_is(st, "andes") {
+        return true
+    }
+    return false
+}
+
+fn prelude(st: &mut Stemmer) {
+    st.yfound = false
+    if len(st.w) > 0 && st.w[0] == '\'' {
+        var t: [i32] = seq_new()
+        for i in 1..len(st.w) {
+            push(t, st.w[i])
+        }
+        st.w = t
+    }
+    if len(st.w) > 0 && st.w[0] == 'y' {
+        st.w[0] = 'Y'
+        st.yfound = true
+    }
+    for i in 1..len(st.w) {
+        if st.w[i] == 'y' && sv(st.w[i - 1]) {
+            st.w[i] = 'Y'
+            st.yfound = true
+        }
+    }
+}
+
+// The position after the first vowel at or after `c`, or -1.
+fn past_v(st: &Stemmer, c: i32) -> i32 {
+    var i = c
+    while i < len(st.w) {
+        if sv(st.w[i]) {
+            return i + 1
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// The position after the first non-vowel at or after `c`, or -1.
+fn past_nonv(st: &Stemmer, c: i32) -> i32 {
+    var i = c
+    while i < len(st.w) {
+        if !sv(st.w[i]) {
+            return i + 1
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn mark_regions(st: &mut Stemmer) {
+    let n = len(st.w)
+    st.p1 = n
+    st.p2 = n
+    var c = -1
+    if seg(st, 0, "univers") {
+        c = 7
+    } else if seg(st, 0, "commun") {
+        c = 6
+    } else if seg(st, 0, "gener") || seg(st, 0, "arsen") || seg(st, 0, "later") || seg(st, 0, "emerg") || seg(st, 0, "organ") || seg(st, 0, "inter") {
+        c = 5
+    } else if seg(st, 0, "past") {
+        c = 4
+    } else {
+        c = past_v(st, 0)
+        if c < 0 {
+            return
+        }
+        c = past_nonv(st, c)
+        if c < 0 {
+            return
+        }
+    }
+    st.p1 = c
+    c = past_v(st, c)
+    if c < 0 {
+        return
+    }
+    c = past_nonv(st, c)
+    if c < 0 {
+        return
+    }
+    st.p2 = c
+}
+
+// The `shortv` routine with the cursor at `c`: the word part before `c`
+// ends in a short syllable.
+fn shortv(st: &Stemmer, c: i32) -> bool {
+    if c >= 3 {
+        if !sv_wxy(st.w[c - 1]) && sv(st.w[c - 2]) && !sv(st.w[c - 3]) {
+            return true
+        }
+    }
+    if c == 2 {
+        if !sv(st.w[1]) && sv(st.w[0]) {
+            return true
+        }
+    }
+    return seg(st, c - 4, "past")
+}
+
+fn step1a(st: &mut Stemmer) {
+    let n0 = len(st.w)
+    if ends(st, "'s'") {
+        cut(st, n0 - 3)
+    } else if ends(st, "'s") {
+        cut(st, n0 - 2)
+    } else if ends(st, "'") {
+        cut(st, n0 - 1)
+    }
+    let n = len(st.w)
+    if n == 0 {
+        return
+    }
+    let last = st.w[n - 1]
+    if last == 'd' {
+        if ends(st, "ied") {
+            if n - 3 >= 2 {
+                put(st, n - 3, "i")
+            } else {
+                put(st, n - 3, "ie")
+            }
+        }
+        return
+    }
+    if last != 's' {
+        return
+    }
+    if ends(st, "sses") {
+        put(st, n - 4, "ss")
+        return
+    }
+    if ends(st, "ies") {
+        if n - 3 >= 2 {
+            put(st, n - 3, "i")
+        } else {
+            put(st, n - 3, "ie")
+        }
+        return
+    }
+    if ends(st, "us") || ends(st, "ss") {
+        return
+    }
+    // 's': delete it if a vowel comes before the character preceding it.
+    if n >= 2 {
+        for i in 0..n - 2 {
+            if sv(st.w[i]) {
+                cut(st, n - 1)
+                return
+            }
+        }
+    }
+}
+
+// Step 1b for the suffixes -ed, -edly, -ing and -ingly starting at `s`.
+fn step1b_general(st: &mut Stemmer, s: i32) {
+    var has = false
+    for i in 0..s {
+        if sv(st.w[i]) {
+            has = true
+            break
+        }
+    }
+    if !has {
+        return
+    }
+    cut(st, s)
+    let n = s
+    if n >= 2 {
+        let a = st.w[n - 2]
+        let b = st.w[n - 1]
+        if (a == 'a' && b == 't') || (a == 'b' && b == 'l') || (a == 'i' && b == 'z') {
+            push(st.w, 'e')
+            return
+        }
+        if a == b && (b == 'b' || b == 'd' || b == 'f' || b == 'g' || b == 'm' || b == 'n' || b == 'p' || b == 'r' || b == 't') {
+            if n == 3 {
+                let f = st.w[0]
+                if f == 'a' || f == 'e' || f == 'o' {
+                    return
+                }
+            }
+            cut(st, n - 1)
+            return
+        }
+    }
+    if n == st.p1 && shortv(st, n) {
+        push(st.w, 'e')
+    }
+}
+
+fn step1b(st: &mut Stemmer) {
+    let n = len(st.w)
+    var s = -1
+    var kind = 0
+    if ends(st, "eedly") {
+        s = n - 5
+        kind = 1
+    } else if ends(st, "ingly") {
+        s = n - 5
+        kind = 2
+    } else if ends(st, "edly") {
+        s = n - 4
+        kind = 2
+    } else if ends(st, "eed") {
+        s = n - 3
+        kind = 1
+    } else if ends(st, "ing") {
+        s = n - 3
+        kind = 3
+    } else if ends(st, "ed") {
+        s = n - 2
+        kind = 2
+    } else {
+        return
+    }
+    if kind == 1 {
+        if s >= st.p1 {
+            if s == 4 && (seg(st, 0, "proc") || seg(st, 0, "succ")) {
+                return
+            }
+            if s == 3 && seg(st, 0, "exc") {
+                return
+            }
+            put(st, s, "ee")
+        }
+        return
+    }
+    if kind == 3 {
+        if seg(st, s - 4, "cann") || seg(st, s - 4, "herr") || seg(st, s - 4, "earr") || seg(st, s - 4, "even") {
+            if s == 4 {
+                return
+            }
+        } else if seg(st, s - 3, "inn") || seg(st, s - 3, "out") {
+            if s == 3 {
+                return
+            }
+        } else if s >= 1 && st.w[s - 1] == 'y' {
+            if s == 2 && !sv(st.w[0]) {
+                put(st, 1, "ie")
+                return
+            }
+        }
+    }
+    step1b_general(st, s)
+}
+
+fn step1c(st: &mut Stemmer) {
+    let n = len(st.w)
+    if n >= 3 && (st.w[n - 1] == 'y' || st.w[n - 1] == 'Y') && !sv(st.w[n - 2]) {
+        st.w[n - 1] = 'i'
+    }
+}
+
+fn step2(st: &mut Stemmer) {
+    let n = len(st.w)
+    if n == 0 {
+        return
+    }
+    let r = st.p1
+    let last = st.w[n - 1]
+    if last == 'l' {
+        if sfx(st, "ational", "ate", r) {
+            return
+        }
+        let x = sfx(st, "tional", "tion", r)
+        return
+    }
+    if last == 'i' {
+        if sfx(st, "biliti", "ble", r) || sfx(st, "lessli", "less", r) {
+            return
+        }
+        if sfx(st, "entli", "ent", r) || sfx(st, "aliti", "al", r) || sfx(st, "ousli", "ous", r) {
+            return
+        }
+        if sfx(st, "iviti", "ive", r) || sfx(st, "fulli", "ful", r) {
+            return
+        }
+        if sfx(st, "enci", "ence", r) || sfx(st, "anci", "ance", r) || sfx(st, "abli", "able", r) {
+            return
+        }
+        if sfx(st, "alli", "al", r) || sfx(st, "bli", "ble", r) {
+            return
+        }
+        if ends(st, "ogi") {
+            let s = n - 3
+            if s >= r && s >= 1 && st.w[s - 1] == 'l' {
+                put(st, s, "og")
+            }
+            return
+        }
+        if ends(st, "li") {
+            let s = n - 2
+            if s >= r && s >= 1 && valid_li(st.w[s - 1]) {
+                cut(st, s)
+            }
+        }
+        return
+    }
+    if last == 'r' {
+        if sfx(st, "izer", "ize", r) {
+            return
+        }
+        let x = sfx(st, "ator", "ate", r)
+        return
+    }
+    if last == 'n' {
+        if sfx(st, "ization", "ize", r) {
+            return
+        }
+        let x = sfx(st, "ation", "ate", r)
+        return
+    }
+    if last == 'm' {
+        let x = sfx(st, "alism", "al", r)
+        return
+    }
+    if last == 's' {
+        if sfx(st, "fulness", "ful", r) || sfx(st, "ousness", "ous", r) {
+            return
+        }
+        let x = sfx(st, "iveness", "ive", r)
+        return
+    }
+    if last == 't' {
+        let x = sfx(st, "ogist", "og", r)
+    }
+}
+
+fn step3(st: &mut Stemmer) {
+    let n = len(st.w)
+    if n == 0 {
+        return
+    }
+    let r = st.p1
+    let last = st.w[n - 1]
+    if last == 'l' {
+        if sfx(st, "ational", "ate", r) || sfx(st, "tional", "tion", r) {
+            return
+        }
+        if sfx(st, "ical", "ic", r) {
+            return
+        }
+        let x = sfx(st, "ful", "", r)
+        return
+    }
+    if last == 'e' {
+        if sfx(st, "alize", "al", r) || sfx(st, "icate", "ic", r) {
+            return
+        }
+        if ends(st, "ative") {
+            let s = n - 5
+            if s >= r && s >= st.p2 {
+                cut(st, s)
+            }
+        }
+        return
+    }
+    if last == 'i' {
+        let x = sfx(st, "iciti", "ic", r)
+        return
+    }
+    if last == 's' {
+        let x = sfx(st, "ness", "", r)
+    }
+}
+
+fn step4(st: &mut Stemmer) {
+    let n = len(st.w)
+    if n == 0 {
+        return
+    }
+    let r = st.p2
+    let last = st.w[n - 1]
+    if last == 'l' {
+        let x = sfx(st, "al", "", r)
+        return
+    }
+    if last == 'e' {
+        if sfx(st, "ance", "", r) || sfx(st, "ence", "", r) || sfx(st, "able", "", r) || sfx(st, "ible", "", r) {
+            return
+        }
+        if sfx(st, "ate", "", r) || sfx(st, "ive", "", r) {
+            return
+        }
+        let x = sfx(st, "ize", "", r)
+        return
+    }
+    if last == 'r' {
+        let x = sfx(st, "er", "", r)
+        return
+    }
+    if last == 'c' {
+        let x = sfx(st, "ic", "", r)
+        return
+    }
+    if last == 't' {
+        if sfx(st, "ement", "", r) || sfx(st, "ment", "", r) {
+            return
+        }
+        if sfx(st, "ant", "", r) {
+            return
+        }
+        let x = sfx(st, "ent", "", r)
+        return
+    }
+    if last == 'm' {
+        let x = sfx(st, "ism", "", r)
+        return
+    }
+    if last == 'i' {
+        let x = sfx(st, "iti", "", r)
+        return
+    }
+    if last == 's' {
+        let x = sfx(st, "ous", "", r)
+        return
+    }
+    if last == 'n' {
+        if ends(st, "ion") {
+            let s = n - 3
+            if s >= r && s >= 1 && (st.w[s - 1] == 's' || st.w[s - 1] == 't') {
+                cut(st, s)
+            }
+        }
+    }
+}
+
+fn step5(st: &mut Stemmer) {
+    let n = len(st.w)
+    if n == 0 {
+        return
+    }
+    let s = n - 1
+    let last = st.w[s]
+    if last == 'e' {
+        if s >= st.p2 || (s >= st.p1 && !shortv(st, s)) {
+            cut(st, s)
+        }
+        return
+    }
+    if last == 'l' {
+        if s >= st.p2 && s >= 1 && st.w[s - 1] == 'l' {
+            cut(st, s)
+        }
+    }
+}
+
+fn stem_cps(st: &mut Stemmer) {
+    if exception1(st) {
+        return
+    }
+    if len(st.w) < 3 {
+        return
+    }
+    prelude(st)
+    mark_regions(st)
+    step1a(st)
+    step1b(st)
+    step1c(st)
+    step2(st)
+    step3(st)
+    step4(st)
+    step5(st)
+    if st.yfound {
+        for i in 0..len(st.w) {
+            if st.w[i] == 'Y' {
+                st.w[i] = 'y'
+            }
+        }
+    }
+}
+
+/// Append the Snowball English stem of `word` to `out`. `word` should be lowercase; text that is not valid UTF-8 is appended unchanged.
+pub fn stem_into(st: &mut Stemmer, word: &[u8], out: &mut bytes) {
+    clear_i32(&mut st.w)
+    if !decode_all(word, &mut st.w) {
+        std::append_bytes(out, word)
+        return
+    }
+    stem_cps(st)
+    for i in 0..len(st.w) {
+        put_cp(out, st.w[i])
+    }
+}
+
+/// The Snowball English stem of `word` (see `stem_into`).
+pub fn stem(word: &[u8]) -> bytes {
+    var st = stemmer_new()
+    var out: bytes = seq_new()
+    stem_into(&mut st, word, &mut out)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Analyzer
+// ---------------------------------------------------------------------------
+
+/// How text becomes terms. Change the plain fields before giving it to an index:
+///   - `lowercase`: fold case with `fold_cp`;
+///   - `fold_accents`: strip accents from Latin letters (see `strip_accents`);
+///   - `stem`: apply the Snowball English stemmer;
+///   - `min_token_bytes`, `max_token_bytes`: words shorter or longer (in
+///     bytes, after folding) are skipped, though they still take a position;
+///   - `ngram_min`, `ngram_max`: when `ngram_min` is above 0, an indexed word
+///     also gives its leading `ngram_min` to `ngram_max` characters (shorter
+///     than the word itself) as extra terms at the same position, so that a
+///     partly typed word matches. Queries are not split into n-grams.
+/// `stopwords` holds the stopword list (set it with `set_stopwords`);
+/// `cache` and `stemmer` are working state.
+pub struct Analyzer {
+    lowercase: bool,
+    fold_accents: bool,
+    stem: bool,
+    min_token_bytes: i32,
+    max_token_bytes: i32,
+    ngram_min: i32,
+    ngram_max: i32,
+    stopwords: ByteMap,
+    cache: Map<bytes>,
+    stemmer: Stemmer,
+}
+
+/// The default English list: the 33 stopwords of Lucene's English analyzer.
+pub fn english_stopwords() -> str {
+    return "a an and are as at be but by for if in into is it no not of on or such that the their then there these they this to was will with"
+}
+
+/// The English analyzer: lowercase, accents stripped, English stopwords, Snowball stemming, words of 1 to 64 bytes, no n-grams.
+pub fn analyzer_english() -> Analyzer {
+    var a = Analyzer {
+        lowercase: true,
+        fold_accents: true,
+        stem: true,
+        min_token_bytes: 1,
+        max_token_bytes: 64,
+        ngram_min: 0,
+        ngram_max: 0,
+        stopwords: std::byte_map_new(),
+        cache: std::map_new(),
+        stemmer: stemmer_new(),
+    }
+    let s = english_stopwords()
+    set_stopwords(&mut a, &s)
+    return a
+}
+
+/// A plain analyzer: lowercase and accents stripped, no stopwords, no stemming.
+pub fn analyzer_simple() -> Analyzer {
+    var a = analyzer_english()
+    a.stem = false
+    a.stopwords = std::byte_map_new()
+    return a
+}
+
+/// Fold `text` as the analyzer folds a word: lowercase and strip accents as its options say.
+pub fn normalize(a: &Analyzer, text: &[u8]) -> bytes {
+    let tbl = accent_table()
+    var out: bytes = seq_new()
+    var i = 0
+    let n = len(text)
+    while i < n {
+        let v = dec(text, i)
+        var cp = v >> 3
+        if cp < 0 {
+            push(out, text[i])
+        } else {
+            if a.lowercase {
+                cp = fold_cp(cp)
+            }
+            if a.fold_accents {
+                strip_cp(&tbl, cp, &mut out)
+            } else {
+                put_cp(&mut out, cp)
+            }
+        }
+        i = i + (v & 7)
+    }
+    return out
+}
+
+/// Replace the stopword list by the words of `words`, separated by ASCII whitespace. Each is folded as the analyzer folds text, so set `lowercase` and `fold_accents` first. An empty text removes every stopword.
+pub fn set_stopwords_bytes(a: &mut Analyzer, words: &[u8]) {
+    var m = std::byte_map_new()
+    var i = 0
+    let n = len(words)
+    while i < n {
+        while i < n && (words[i] == ' ' || words[i] == '\t' || words[i] == '\n' || words[i] == '\r') {
+            i = i + 1
+        }
+        let s = i
+        while i < n && !(words[i] == ' ' || words[i] == '\t' || words[i] == '\n' || words[i] == '\r') {
+            i = i + 1
+        }
+        if i > s {
+            let w = normalize(a, words[s:i])
+            std::byte_map_put(&mut m, &w, 1)
+        }
+    }
+    a.stopwords = m
+}
+
+/// `set_stopwords_bytes` for text.
+pub fn set_stopwords(a: &mut Analyzer, words: &str) {
+    let b = std::bytes_from_str(words)
+    set_stopwords_bytes(a, &b)
+}
+
+/// Whether `word`, folded as the analyzer folds text, is a stopword.
+pub fn is_stopword(a: &Analyzer, word: &[u8]) -> bool {
+    let w = normalize(a, word)
+    return std::byte_map_contains(&a.stopwords, &w)
+}
+
+/// The terms of a text, in order. Term `i` is `text[token_start(t, i):token_end(t, i)]`. `pos` is its word position (stopwords and skipped words take a position too, and n-grams share their word's), and `src_start`, `src_end` are the byte offsets of its word in the analyzed text. `words` counts the terms that are not n-grams.
+pub struct Tokens {
+    text: bytes,
+    ends: [i32],
+    pos: [i32],
+    src_start: [i32],
+    src_end: [i32],
+    words: i32,
+}
+
+/// An empty token list.
+pub fn tokens_new() -> Tokens {
+    return Tokens { text: seq_new(), ends: seq_new(), pos: seq_new(), src_start: seq_new(), src_end: seq_new(), words: 0 }
+}
+
+/// Remove every token, keeping the storage.
+pub fn tokens_clear(t: &mut Tokens) {
+    clear_bytes(&mut t.text)
+    clear_i32(&mut t.ends)
+    clear_i32(&mut t.pos)
+    clear_i32(&mut t.src_start)
+    clear_i32(&mut t.src_end)
+    t.words = 0
+}
+
+/// The number of tokens.
+pub fn token_count(t: &Tokens) -> i32 {
+    return len(t.ends)
+}
+
+/// Where token `i` starts in `t.text` (0 for a bad index).
+pub fn token_start(t: &Tokens, i: i32) -> i32 {
+    if i <= 0 || i >= len(t.ends) {
+        return 0
+    }
+    return t.ends[i - 1]
+}
+
+/// Where token `i` ends in `t.text` (0 for a bad index).
+pub fn token_end(t: &Tokens, i: i32) -> i32 {
+    if i < 0 || i >= len(t.ends) {
+        return 0
+    }
+    return t.ends[i]
+}
+
+/// A copy of token `i` (empty for a bad index).
+pub fn token_bytes(t: &Tokens, i: i32) -> bytes {
+    let s = token_start(t, i)
+    let e = token_end(t, i)
+    return std::clone_bytes(t.text[s:e])
+}
+
+/// Whether token `i` is the text `s`.
+pub fn token_eq_str(t: &Tokens, i: i32, s: &str) -> bool {
+    if i < 0 || i >= len(t.ends) {
+        return false
+    }
+    let a = token_start(t, i)
+    let e = token_end(t, i)
+    return std::bytes_eq_str(t.text[a:e], s)
+}
+
+// Byte length of the first `k` code points of `b`.
+fn prefix_bytes(b: &[u8], k: i32) -> i32 {
+    var i = 0
+    var c = 0
+    while i < len(b) && c < k {
+        let v = dec(b, i)
+        i = i + (v & 7)
+        c = c + 1
+    }
+    return i
+}
+
+// Analysis modes: bit 1 emits edge n-grams, bit 2 keeps stopwords, bit 4
+// skips stemming.
+fn mode_ngrams() -> i32 {
+    return 1
+}
+
+fn mode_keep_stop() -> i32 {
+    return 2
+}
+
+fn mode_no_stem() -> i32 {
+    return 4
+}
+
+// Analyze `text`, appending to `out`, numbering words from `base`. Returns
+// the position after the last word (`base` when there is none).
+fn analyze_mode(a: &mut Analyzer, text: &[u8], out: &mut Tokens, mode: i32, base: i32) -> i32 {
+    let tbl = accent_table()
+    var norm: bytes = seq_new()
+    var i = 0
+    let n = len(text)
+    var p = base
+    while i < n {
+        let v0 = dec(text, i)
+        if !is_word_cp(v0 >> 3) {
+            i = i + (v0 & 7)
+            continue
+        }
+        let ws = i
+        clear_bytes(&mut norm)
+        var nchars = 0
+        while i < n {
+            let v = dec(text, i)
+            var c = v >> 3
+            if !is_word_cp(c) {
+                break
+            }
+            if a.lowercase {
+                c = fold_cp(c)
+            }
+            if c < 128 {
+                push(norm, c as u8)
+            } else if a.fold_accents && c >= 192 && c < 384 {
+                strip_cp(&tbl, c, &mut norm)
+            } else {
+                put_cp(&mut norm, c)
+            }
+            nchars = nchars + 1
+            i = i + (v & 7)
+        }
+        let we = i
+        let pos = p
+        p = p + 1
+        if len(norm) < a.min_token_bytes || len(norm) > a.max_token_bytes {
+            continue
+        }
+        if (mode & 2) == 0 && std::byte_map_contains(&a.stopwords, &norm) {
+            continue
+        }
+        let ts = len(out.text)
+        if a.stem && (mode & 4) == 0 {
+            let k = std::map_index(&a.cache, &norm)
+            if k >= 0 {
+                let s = &a.cache.values[k]
+                std::append_bytes(&mut out.text, s)
+            } else {
+                var st_out: bytes = seq_new()
+                stem_into(&mut a.stemmer, &norm, &mut st_out)
+                std::append_bytes(&mut out.text, &st_out)
+                if std::map_len(&a.cache) >= 100000 {
+                    a.cache = std::map_new()
+                }
+                std::map_put(&mut a.cache, &norm, st_out)
+            }
+        } else {
+            std::append_bytes(&mut out.text, &norm)
+        }
+        let te = len(out.text)
+        push(out.ends, te)
+        push(out.pos, pos)
+        push(out.src_start, ws)
+        push(out.src_end, we)
+        out.words = out.words + 1
+        if (mode & 1) != 0 && a.ngram_min > 0 {
+            var k = a.ngram_min
+            while k <= a.ngram_max && k < nchars {
+                let gb = prefix_bytes(&norm, k)
+                var same = false
+                {
+                    same = std::bytes_eq(out.text[ts:te], norm[0:gb])
+                }
+                if !same {
+                    std::append_byte_slice(&mut out.text, norm[0:gb])
+                    push(out.ends, len(out.text))
+                    push(out.pos, pos)
+                    push(out.src_start, ws)
+                    push(out.src_end, we)
+                }
+                k = k + 1
+            }
+        }
+    }
+    return p
+}
+
+/// Analyze `text` into `out` (cleared first): split into words, fold, drop stopwords, stem, and add n-grams if the analyzer asks for them.
+pub fn analyze(a: &mut Analyzer, text: &[u8], out: &mut Tokens) {
+    tokens_clear(out)
+    let p = analyze_mode(a, text, out, mode_ngrams(), 0)
+}
+
+/// `analyze` for text.
+pub fn analyze_str(a: &mut Analyzer, text: &str, out: &mut Tokens) {
+    let b = std::bytes_from_str(text)
+    analyze(a, &b, out)
+}
+
+// ---------------------------------------------------------------------------
+// Numbers: logarithm, BM25, varints, CRC-32, edit distance
+// ---------------------------------------------------------------------------
+
+/// The natural logarithm of `x`, within a few units in the last place: -inf for 0, NaN for a negative number or NaN, inf for inf.
+pub fn ln(x: f64) -> f64 {
+    if x != x || x < 0.0 {
+        return 0.0 / 0.0
+    }
+    if x == 0.0 {
+        return -1.0 / 0.0
+    }
+    if x > 1.7976931348623157e308 {
+        return x
+    }
+    var m = x
+    var e: i64 = 0
+    while m >= 1.8446744073709552e19 {
+        m = m / 1.8446744073709552e19
+        e = e + 64
+    }
+    while m < 5.421010862427522e-20 {
+        m = m * 1.8446744073709552e19
+        e = e - 64
+    }
+    while m >= 2.0 {
+        m = m / 2.0
+        e = e + 1
+    }
+    while m < 1.0 {
+        m = m * 2.0
+        e = e - 1
+    }
+    if m > 1.4142135623730951 {
+        m = m / 2.0
+        e = e + 1
+    }
+    // ln(m) = 2 atanh(s) with s = (m - 1) / (m + 1), |s| < 0.1716.
+    let s = (m - 1.0) / (m + 1.0)
+    let s2 = s * s
+    var term = s
+    var sum = 0.0
+    var k = 1.0
+    var i = 0
+    while i < 30 {
+        let add = term / k
+        sum = sum + add
+        if std::fabs(add) < 1.0e-20 {
+            break
+        }
+        term = term * s2
+        k = k + 2.0
+        i = i + 1
+    }
+    let fe = e as f64
+    return fe * 1.9082149292705877e-10 + 2.0 * sum + fe * 0.6931471803691238
+}
+
+/// The BM25 inverse document frequency `ln(1 + (n - df + 0.5) / (df + 0.5))` for `n` documents of which `df` hold the term.
+pub fn bm25_idf(n: i64, df: i64) -> f64 {
+    return ln(1.0 + ((n - df) as f64 + 0.5) / ((df as f64) + 0.5))
+}
+
+/// The BM25 weight of one term in one field: `idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl / avgdl))`.
+pub fn bm25_term(idf: f64, tf: f64, dl: f64, avgdl: f64, k1: f64, b: f64) -> f64 {
+    var avg = avgdl
+    if !(avg > 0.0) {
+        avg = 1.0
+    }
+    return idf * (tf * (k1 + 1.0) / (tf + k1 * (1.0 - b + b * dl / avg)))
+}
+
+fn w_var(out: &mut bytes, v: i64) {
+    var x = v
+    while x >= 128 {
+        push(out, ((x & 127) | 128) as u8)
+        x = x >> 7
+    }
+    if x < 0 {
+        x = 0
+    }
+    push(out, x as u8)
+}
+
+// A read position in a buffer. `bad` is set, and stays set, when a read
+// runs past the end or meets an over-long varint.
+struct Rd {
+    at: i32,
+    bad: bool,
+}
+
+fn r_var(d: &[u8], r: &mut Rd) -> i64 {
+    var v: i64 = 0
+    var shift: i64 = 0
+    while true {
+        if r.bad || r.at >= len(d) {
+            r.bad = true
+            return 0
+        }
+        let c = d[r.at] as i64
+        r.at = r.at + 1
+        if shift == 56 && c > 127 {
+            r.bad = true
+            return 0
+        }
+        v = v | ((c & 127) << shift)
+        if c < 128 {
+            return v
+        }
+        shift = shift + 7
+    }
+    return v
+}
+
+/// The CRC-32 (IEEE 802.3, as zlib computes it) of `data`, from 0 to 4294967295.
+pub fn crc32(data: &[u8]) -> i64 {
+    var table: [i64] = seq_new()
+    for n in 0..256 {
+        var c = n as i64
+        for k in 0..8 {
+            if (c & 1) == 1 {
+                c = 3988292384 ^ (c >> 1)
+            } else {
+                c = c >> 1
+            }
+        }
+        push(table, c)
+    }
+    var crc: i64 = 4294967295
+    for i in 0..len(data) {
+        let x = (crc ^ (data[i] as i64)) & 255
+        crc = table[x] ^ (crc >> 8)
+    }
+    return crc ^ 4294967295
+}
+
+// Levenshtein distance between two code point sequences, or `max + 1` when
+// it is above `max`.
+// Bounded Levenshtein distance over code points: only the diagonal band of
+// width 2 * max + 1 is computed, so the cost is O(len(a) * max). `prev` and
+// `cur` are scratch rows the caller may reuse between calls.
+fn lev_cps(a: &[i32], b: &[i32], max0: i32, prev: &mut [i32], cur: &mut [i32]) -> i32 {
+    let la = len(a)
+    let lb = len(b)
+    var max = max0
+    if max > la + lb {
+        max = la + lb
+    }
+    if la - lb > max || lb - la > max {
+        return max + 1
+    }
+    let big = max + 1
+    clear_i32(prev)
+    clear_i32(cur)
+    for j in 0..lb + 1 {
+        if j <= max {
+            push(prev, j)
+        } else {
+            push(prev, big)
+        }
+        push(cur, big)
+    }
+    for i in 1..la + 1 {
+        var lo = i - max
+        if lo < 1 {
+            lo = 1
+        }
+        var hi = i + max
+        if hi > lb {
+            hi = lb
+        }
+        if lo - 1 == 0 {
+            if i <= max {
+                cur[0] = i
+            } else {
+                cur[0] = big
+            }
+        } else {
+            cur[lo - 1] = big
+        }
+        var best = cur[lo - 1]
+        for j in lo..hi + 1 {
+            var cost = 1
+            if a[i - 1] == b[j - 1] {
+                cost = 0
+            }
+            var v = prev[j - 1] + cost
+            if prev[j] + 1 < v {
+                v = prev[j] + 1
+            }
+            if cur[j - 1] + 1 < v {
+                v = cur[j - 1] + 1
+            }
+            if v > big {
+                v = big
+            }
+            cur[j] = v
+            if v < best {
+                best = v
+            }
+        }
+        if hi + 1 <= lb {
+            cur[hi + 1] = big
+        }
+        if best > max {
+            return big
+        }
+        var top = hi + 1
+        if top > lb {
+            top = lb
+        }
+        for j in lo - 1..top + 1 {
+            prev[j] = cur[j]
+        }
+    }
+    if prev[lb] > max {
+        return big
+    }
+    return prev[lb]
+}
+
+/// The Levenshtein distance between two texts counted in code points (bytes for text that is not valid UTF-8), or `max + 1` when it is above `max` (a negative `max` counts as 0).
+pub fn levenshtein(a: &[u8], b: &[u8], max: i32) -> i32 {
+    var m = max
+    if m < 0 {
+        m = 0
+    }
+    var ca: [i32] = seq_new()
+    var cb: [i32] = seq_new()
+    if !decode_all(a, &mut ca) {
+        clear_i32(&mut ca)
+        for x in a {
+            push(ca, x as i32)
+        }
+    }
+    if !decode_all(b, &mut cb) {
+        clear_i32(&mut cb)
+        for x in b {
+            push(cb, x as i32)
+        }
+    }
+    var p1: [i32] = seq_new()
+    var p2: [i32] = seq_new()
+    return lev_cps(&ca, &cb, m, &mut p1, &mut p2)
+}
+
+// ---------------------------------------------------------------------------
+// Index
+// ---------------------------------------------------------------------------
+
+/// A field of an index. A text field is analyzed into terms with positions; a keyword field keeps each value whole, for exact matches (`tag:value`) and facet counts. A `stored` field keeps its text for `stored`, `match_offsets` and `snippet`. `boost` multiplies the field's BM25 score.
+pub struct Field {
+    name: bytes,
+    boost: f64,
+    keyword: bool,
+    stored: bool,
+}
+
+/// An inverted index. Set `k1` (default 1.2) and `b` (0.75) to tune BM25, `default_and` (true) to choose what juxtaposed query clauses mean, and `max_expansions` (1024) to bound the terms a prefix or fuzzy query expands to. The other fields are the index itself: read them, but change them only through the functions.
+///   - `ids` maps a document id to its document number; `doc_ids`,
+///     `alive`, `flen` (per document and field: the number of terms),
+///     `stored`, `kw_start` and `kw_terms` are indexed by document number;
+///   - `dict` maps a term key (one byte with the field number, then the
+///     term) to its term number; `posts[t]` holds the term's postings:
+///     for each document, the varint document-number delta, the term
+///     frequency and the varint position deltas;
+///   - `live` and `dead` count live and deleted documents.
+pub struct Index {
+    fields: [Field],
+    analyzer: Analyzer,
+    k1: f64,
+    b: f64,
+    default_and: bool,
+    max_expansions: i32,
+    ids: Map<i32>,
+    doc_ids: [bytes],
+    alive: [bool],
+    flen: [i32],
+    stored: [bytes],
+    kw_start: [i32],
+    kw_terms: [i32],
+    live: i32,
+    dead: i32,
+    flen_total: [i64],
+    dict: Map<i32>,
+    posts: [bytes],
+    tlast: [i32],
+    tdocs: [i32],
+    sorted: [i32],
+    sorted_ok: bool,
+}
+
+/// An empty index that analyzes text with `a`. Define its fields before adding documents.
+pub fn index_new(a: Analyzer) -> Index {
+    var kw: [i32] = seq_new()
+    push(kw, 0)
+    return Index {
+        fields: seq_new(),
+        analyzer: a,
+        k1: 1.2,
+        b: 0.75,
+        default_and: true,
+        max_expansions: 1024,
+        ids: std::map_new(),
+        doc_ids: seq_new(),
+        alive: seq_new(),
+        flen: seq_new(),
+        stored: seq_new(),
+        kw_start: kw,
+        kw_terms: seq_new(),
+        live: 0,
+        dead: 0,
+        flen_total: seq_new(),
+        dict: std::map_new(),
+        posts: seq_new(),
+        tlast: seq_new(),
+        tdocs: seq_new(),
+        sorted: seq_new(),
+        sorted_ok: false,
+    }
+}
+
+fn name_ok(name: &[u8]) -> bool {
+    let n = len(name)
+    if n == 0 || n > 64 {
+        return false
+    }
+    for i in 0..n {
+        let c = name[i]
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        let more = (c >= '0' && c <= '9') || c == '.' || c == '-'
+        if !letter && !(i > 0 && more) {
+            return false
+        }
+    }
+    if std::bytes_eq_str(name, "AND") || std::bytes_eq_str(name, "OR") || std::bytes_eq_str(name, "NOT") {
+        return false
+    }
+    return true
+}
+
+/// The number of the field named `name`, or -1.
+pub fn field_index(ix: &Index, name: &[u8]) -> i32 {
+    for i in 0..len(ix.fields) {
+        let f = &ix.fields[i]
+        if std::bytes_eq(&f.name, name) {
+            return i
+        }
+    }
+    return -1
+}
+
+/// `field_index` for text.
+pub fn field_index_str(ix: &Index, name: &str) -> i32 {
+    let b = std::bytes_from_str(name)
+    return field_index(ix, &b)
+}
+
+fn add_field(ix: &mut Index, name: &str, boost: f64, keyword: bool, stored: bool) -> i32 {
+    let nb = std::bytes_from_str(name)
+    if len(ix.doc_ids) > 0 || !name_ok(&nb) || field_index(ix, &nb) >= 0 || len(ix.fields) >= 250 {
+        return -1
+    }
+    if !(boost >= 0.0 && boost <= 1.0e300) {
+        return -1
+    }
+    push(ix.fields, Field { name: nb, boost: boost, keyword: keyword, stored: stored })
+    push(ix.flen_total, 0)
+    return len(ix.fields) - 1
+}
+
+/// Add a text field and return its number, or -1 if the index already has documents, the name is taken or not valid (1 to 64 ASCII letters, digits, `_`, `.` and `-`, starting with a letter or `_`, and not `AND`, `OR` or `NOT`), there are 250 fields already, or `boost` is negative or not finite.
+pub fn add_text_field(ix: &mut Index, name: &str, boost: f64, stored: bool) -> i32 {
+    return add_field(ix, name, boost, false, stored)
+}
+
+/// Add a keyword field (boost 1) and return its number, or -1 as for `add_text_field`.
+pub fn add_keyword_field(ix: &mut Index, name: &str, stored: bool) -> i32 {
+    return add_field(ix, name, 1.0, true, stored)
+}
+
+/// A document to add: an id and (field name, value) pairs. A field may be given more than once: a text field's values are indexed with a gap of 100 positions between them, so a phrase does not match across two values, and a keyword field gets each value as a separate term.
+pub struct Doc {
+    id: bytes,
+    names: [bytes],
+    values: [bytes],
+}
+
+/// A document with the id `id` and no fields yet.
+pub fn doc_new(id: &str) -> Doc {
+    return Doc { id: std::bytes_from_str(id), names: seq_new(), values: seq_new() }
+}
+
+/// `doc_new` for an id held as bytes.
+pub fn doc_new_bytes(id: &[u8]) -> Doc {
+    return Doc { id: std::clone_bytes(id), names: seq_new(), values: seq_new() }
+}
+
+/// Add a value for the field named `field`.
+pub fn doc_add(d: &mut Doc, field: &str, value: &str) {
+    push(d.names, std::bytes_from_str(field))
+    push(d.values, std::bytes_from_str(value))
+}
+
+/// `doc_add` for a value held as bytes (it need not be UTF-8).
+pub fn doc_add_bytes(d: &mut Doc, field: &str, value: &[u8]) {
+    push(d.names, std::bytes_from_str(field))
+    push(d.values, std::clone_bytes(value))
+}
+
+/// Why `add` refused a document. Nothing is changed in that case.
+///   - `EmptyId`: the id is empty;
+///   - `UnknownField`: a value names a field the index does not have;
+///   - `TooLarge`: the id is longer than 65536 bytes, or the values add up
+///     to more than 1000000000 bytes;
+///   - `Full`: the index cannot number another document.
+pub enum AddError {
+    EmptyId,
+    UnknownField,
+    TooLarge,
+    Full,
+}
+
+fn trunc_bytes(b: &mut bytes, n: i32) {
+    while len(b) > n {
+        let x = pop(b)
+    }
+}
+
+/// Add a document and return its document number. A document with the same id is replaced: it is deleted and the new one added under a new number.
+pub fn add(ix: &mut Index, d: &Doc) -> Result<i32, AddError> {
+    let nid = len(d.id)
+    if nid == 0 {
+        return Result::Err(AddError::EmptyId)
+    }
+    if nid > 65536 {
+        return Result::Err(AddError::TooLarge)
+    }
+    let nf = len(ix.fields)
+    var fidx: [i32] = seq_new()
+    var budget: i64 = 0
+    for i in 0..len(d.names) {
+        let f = field_index(ix, &d.names[i])
+        if f < 0 {
+            return Result::Err(AddError::UnknownField)
+        }
+        push(fidx, f)
+        let v = &d.values[i]
+        budget = budget + (len(v) as i64) + 101
+    }
+    if budget > 1000000000 {
+        return Result::Err(AddError::TooLarge)
+    }
+    let ndocs = len(ix.doc_ids)
+    if ((ndocs as i64) + 1) * ((nf as i64) + 1) > 2000000000 {
+        return Result::Err(AddError::Full)
+    }
+    let old = std::map_index(&ix.ids, &d.id)
+    if old >= 0 {
+        let dn = ix.ids.values[old]
+        kill(ix, dn)
+    }
+    let doc = len(ix.doc_ids)
+    push(ix.doc_ids, std::clone_bytes(&d.id))
+    push(ix.alive, true)
+    for f in 0..nf {
+        push(ix.flen, 0)
+        push(ix.stored, seq_new())
+    }
+    let put_at = std::map_put(&mut ix.ids, &d.id, doc)
+
+    // Collect (term key, position) occurrences, keys numbered locally.
+    var toks = tokens_new()
+    var occ: Map<i32> = std::map_new()
+    var occ_t: [i32] = seq_new()
+    var occ_p: [i32] = seq_new()
+    var nextpos: [i32] = seq_new()
+    for f in 0..nf {
+        push(nextpos, 0)
+    }
+    var key: bytes = seq_new()
+    for i in 0..len(d.names) {
+        let f = fidx[i]
+        let kw = ix.fields[f].keyword
+        let sto = ix.fields[f].stored
+        let at = doc * nf + f
+        if sto {
+            let v = &d.values[i]
+            let s = &mut ix.stored[at]
+            if len(s) > 0 {
+                push(s, '\n')
+            }
+            std::append_bytes(s, v)
+        }
+        clear_bytes(&mut key)
+        push(key, f as u8)
+        if kw {
+            {
+                let v = &d.values[i]
+                std::append_bytes(&mut key, v)
+            }
+            let l = std::map_index_or_put(&mut occ, &key, 0)
+            push(occ_t, l)
+            push(occ_p, nextpos[f])
+            nextpos[f] = nextpos[f] + 1
+            ix.flen[at] = ix.flen[at] + 1
+        } else {
+            tokens_clear(&mut toks)
+            let start = nextpos[f]
+            var endp = start
+            {
+                let v = &d.values[i]
+                endp = analyze_mode(&mut ix.analyzer, v, &mut toks, mode_ngrams(), start)
+            }
+            for j in 0..token_count(&toks) {
+                trunc_bytes(&mut key, 1)
+                let ts = token_start(&toks, j)
+                let te = token_end(&toks, j)
+                std::append_byte_slice(&mut key, toks.text[ts:te])
+                let l = std::map_index_or_put(&mut occ, &key, 0)
+                push(occ_t, l)
+                push(occ_p, toks.pos[j])
+            }
+            if endp > start {
+                nextpos[f] = endp + 100
+            }
+            ix.flen[at] = ix.flen[at] + toks.words
+        }
+    }
+
+    // Group the positions by term (a counting sort; positions stay in order).
+    let nl = std::map_len(&occ)
+    var cnt: [i32] = seq_new()
+    for l in 0..nl + 1 {
+        push(cnt, 0)
+    }
+    for k in 0..len(occ_t) {
+        let l = occ_t[k]
+        cnt[l + 1] = cnt[l + 1] + 1
+    }
+    for l in 0..nl {
+        cnt[l + 1] = cnt[l + 1] + cnt[l]
+    }
+    var fill: [i32] = seq_new()
+    var sp: [i32] = seq_new()
+    for l in 0..nl {
+        push(fill, cnt[l])
+    }
+    for k in 0..len(occ_p) {
+        push(sp, 0)
+    }
+    for k in 0..len(occ_t) {
+        let l = occ_t[k]
+        sp[fill[l]] = occ_p[k]
+        fill[l] = fill[l] + 1
+    }
+    for l in 0..nl {
+        var t = 0
+        var f = 0
+        {
+            let k = &occ.keys[l]
+            f = k[0] as i32
+            t = std::map_index_or_put(&mut ix.dict, k, 0)
+        }
+        if t == len(ix.posts) {
+            push(ix.posts, seq_new())
+            push(ix.tlast, 0)
+            push(ix.tdocs, 0)
+            ix.sorted_ok = false
+        }
+        var tf = 0
+        var prev = -1
+        for k in cnt[l]..cnt[l + 1] {
+            if sp[k] != prev {
+                tf = tf + 1
+                prev = sp[k]
+            }
+        }
+        let delta = doc - ix.tlast[t]
+        {
+            let p = &mut ix.posts[t]
+            w_var(p, delta as i64)
+            w_var(p, tf as i64)
+            var last = 0
+            var first = true
+            for k in cnt[l]..cnt[l + 1] {
+                let x = sp[k]
+                if first || x != last {
+                    w_var(p, (x - last) as i64)
+                    last = x
+                    first = false
+                }
+            }
+        }
+        ix.tlast[t] = doc
+        ix.tdocs[t] = ix.tdocs[t] + 1
+        if ix.fields[f].keyword {
+            push(ix.kw_terms, t)
+        }
+    }
+    push(ix.kw_start, len(ix.kw_terms))
+    for f in 0..nf {
+        ix.flen_total[f] = ix.flen_total[f] + (ix.flen[doc * nf + f] as i64)
+    }
+    ix.live = ix.live + 1
+    return Result::Ok(doc)
+}
+
+// Mark a document deleted (a tombstone): its postings stay until `compact`.
+fn kill(ix: &mut Index, doc: i32) {
+    if doc < 0 || doc >= len(ix.alive) {
+        return
+    }
+    if !ix.alive[doc] {
+        return
+    }
+    ix.alive[doc] = false
+    ix.live = ix.live - 1
+    ix.dead = ix.dead + 1
+    let nf = len(ix.fields)
+    for f in 0..nf {
+        ix.flen_total[f] = ix.flen_total[f] - (ix.flen[doc * nf + f] as i64)
+        ix.stored[doc * nf + f] = seq_new()
+    }
+    var id: bytes = seq_new()
+    {
+        let r = &ix.doc_ids[doc]
+        std::append_bytes(&mut id, r)
+    }
+    let gone = std::map_remove(&mut ix.ids, &id)
+}
+
+/// Delete the document with id `id`. Returns whether there was one. Its postings remain, ignored, until `compact`.
+pub fn delete(ix: &mut Index, id: &[u8]) -> bool {
+    let at = std::map_index(&ix.ids, id)
+    if at < 0 {
+        return false
+    }
+    let doc = ix.ids.values[at]
+    kill(ix, doc)
+    return true
+}
+
+/// `delete` for an id held as text.
+pub fn delete_str(ix: &mut Index, id: &str) -> bool {
+    let b = std::bytes_from_str(id)
+    return delete(ix, &b)
+}
+
+/// The document number of the live document with id `id`, or -1.
+pub fn doc_number(ix: &Index, id: &[u8]) -> i32 {
+    let at = std::map_index(&ix.ids, id)
+    if at < 0 {
+        return -1
+    }
+    return ix.ids.values[at]
+}
+
+/// `doc_number` for an id held as text.
+pub fn doc_number_str(ix: &Index, id: &str) -> i32 {
+    let b = std::bytes_from_str(id)
+    return doc_number(ix, &b)
+}
+
+/// The number of live documents.
+pub fn doc_count(ix: &Index) -> i32 {
+    return ix.live
+}
+
+/// Whether `doc` is the number of a live document.
+pub fn is_live(ix: &Index, doc: i32) -> bool {
+    return doc >= 0 && doc < len(ix.alive) && ix.alive[doc]
+}
+
+/// The id of document `doc` (empty for a bad number).
+pub fn doc_id(ix: &Index, doc: i32) -> bytes {
+    if doc < 0 || doc >= len(ix.doc_ids) {
+        return seq_new()
+    }
+    return std::clone_bytes(&ix.doc_ids[doc])
+}
+
+/// The stored text of field `field` of live document `doc`; values given more than once are joined with a newline. Empty when the field is not stored or the document is not live.
+pub fn stored(ix: &Index, doc: i32, field: &str) -> bytes {
+    let f = field_index_str(ix, field)
+    if f < 0 || !is_live(ix, doc) {
+        return seq_new()
+    }
+    let nf = len(ix.fields)
+    return std::clone_bytes(&ix.stored[doc * nf + f])
+}
+
+/// The number of terms field `field` of live document `doc` has (keyword values count one each), or -1.
+pub fn field_length(ix: &Index, doc: i32, field: &str) -> i32 {
+    let f = field_index_str(ix, field)
+    if f < 0 || !is_live(ix, doc) {
+        return -1
+    }
+    return ix.flen[doc * len(ix.fields) + f]
+}
+
+/// Counts that describe an index: live and deleted documents, fields, distinct terms (deleted documents' terms included until `compact`), and the bytes of postings and of stored text.
+pub struct Stats {
+    docs: i32,
+    deleted: i32,
+    fields: i32,
+    terms: i32,
+    postings_bytes: i64,
+    stored_bytes: i64,
+}
+
+/// The index's `Stats`.
+pub fn stats(ix: &Index) -> Stats {
+    var pb: i64 = 0
+    for t in 0..len(ix.posts) {
+        let p = &ix.posts[t]
+        pb = pb + (len(p) as i64)
+    }
+    var sb: i64 = 0
+    for i in 0..len(ix.stored) {
+        let s = &ix.stored[i]
+        sb = sb + (len(s) as i64)
+    }
+    return Stats { docs: ix.live, deleted: ix.dead, fields: len(ix.fields), terms: len(ix.posts), postings_bytes: pb, stored_bytes: sb }
+}
+
+// One decoded posting entry at a time. `pos_at` is where the entry's
+// positions start in the postings bytes.
+struct PostRd {
+    at: i32,
+    doc: i64,
+    tf: i32,
+    pos_at: i32,
+    bad: bool,
+}
+
+fn post_rd() -> PostRd {
+    return PostRd { at: 0, doc: 0, tf: 0, pos_at: 0, bad: false }
+}
+
+// Read the next entry header of postings `p` and skip its positions. Returns
+// false at the end or on damaged data.
+fn post_next(p: &[u8], st: &mut PostRd) -> bool {
+    if st.bad || st.at >= len(p) {
+        return false
+    }
+    var r = Rd { at: st.at, bad: false }
+    let delta = r_var(p, &mut r)
+    let tf = r_var(p, &mut r)
+    if r.bad || tf < 1 || tf > (len(p) as i64) || delta > 2147483647 {
+        st.bad = true
+        return false
+    }
+    st.doc = st.doc + delta
+    st.tf = tf as i32
+    st.pos_at = r.at
+    for k in 0..st.tf {
+        let x = r_var(p, &mut r)
+    }
+    if r.bad {
+        st.bad = true
+        return false
+    }
+    st.at = r.at
+    return true
+}
+
+// Append the live documents of term `t` and their frequencies.
+fn decode_term(ix: &Index, t: i32, docs: &mut [i32], tfs: &mut [i32]) {
+    let p = &ix.posts[t]
+    var st = post_rd()
+    let nd = len(ix.alive) as i64
+    while post_next(p, &mut st) {
+        if st.doc >= nd {
+            return
+        }
+        let d = st.doc as i32
+        if ix.alive[d] {
+            push(docs, d)
+            push(tfs, st.tf)
+        }
+    }
+}
+
+// As `decode_term`, also appending each entry's positions to `ps` and the
+// index in `ps` where they start to `pstart`.
+fn decode_term_pos(ix: &Index, t: i32, docs: &mut [i32], tfs: &mut [i32], pstart: &mut [i32], ps: &mut [i32]) {
+    let p = &ix.posts[t]
+    var st = post_rd()
+    let nd = len(ix.alive) as i64
+    while post_next(p, &mut st) {
+        if st.doc >= nd {
+            return
+        }
+        let d = st.doc as i32
+        if ix.alive[d] {
+            push(docs, d)
+            push(tfs, st.tf)
+            push(pstart, len(ps))
+            var r = Rd { at: st.pos_at, bad: false }
+            var pos: i64 = 0
+            for k in 0..st.tf {
+                pos = pos + r_var(p, &mut r)
+                if pos > 2147483647 {
+                    pos = 2147483647
+                }
+                push(ps, pos as i32)
+            }
+        }
+    }
+}
+
+/// Remove deleted documents for good: renumber the live documents in order, rewrite the postings without the deleted ones and drop terms no live document has. Document numbers from before are no longer valid.
+pub fn compact(ix: &mut Index) {
+    if ix.dead == 0 {
+        return
+    }
+    let nf = len(ix.fields)
+    let nd = len(ix.doc_ids)
+    var newnum: [i32] = seq_new()
+    var j = 0
+    for i in 0..nd {
+        if ix.alive[i] {
+            push(newnum, j)
+            j = j + 1
+        } else {
+            push(newnum, -1)
+        }
+    }
+    let nlive = j
+
+    // Postings, with renumbered documents; terms left without documents go.
+    let nt = len(ix.posts)
+    var newt: [i32] = seq_new()
+    var dict: Map<i32> = std::map_new()
+    var kept = 0
+    for t in 0..nt {
+        var out: bytes = seq_new()
+        var ndoc = 0
+        var lastd = 0
+        {
+            let p = &ix.posts[t]
+            var st = post_rd()
+            while post_next(p, &mut st) {
+                if st.doc >= (nd as i64) {
+                    break
+                }
+                let nn = newnum[st.doc as i32]
+                if nn >= 0 {
+                    w_var(&mut out, (nn - lastd) as i64)
+                    w_var(&mut out, st.tf as i64)
+                    var r = Rd { at: st.pos_at, bad: false }
+                    for k in 0..st.tf {
+                        w_var(&mut out, r_var(p, &mut r))
+                    }
+                    lastd = nn
+                    ndoc = ndoc + 1
+                }
+            }
+        }
+        if ndoc == 0 {
+            push(newt, -1)
+        } else {
+            push(newt, kept)
+            {
+                let k = &ix.dict.keys[t]
+                let x = std::map_put(&mut dict, k, kept)
+            }
+            ix.posts[t] = out
+            swap(ix.posts, kept, t)
+            ix.tlast[kept] = lastd
+            ix.tdocs[kept] = ndoc
+            kept = kept + 1
+        }
+    }
+    while len(ix.posts) > kept {
+        let x = pop(ix.posts)
+        let y = pop(ix.tlast)
+        let z = pop(ix.tdocs)
+    }
+    ix.dict = dict
+    ix.sorted_ok = false
+
+    // Documents: move live ones down in place.
+    var kws: [i32] = seq_new()
+    var kwt: [i32] = seq_new()
+    push(kws, 0)
+    for i in 0..nd {
+        let nn = newnum[i]
+        if nn < 0 {
+            continue
+        }
+        for k in ix.kw_start[i]..ix.kw_start[i + 1] {
+            let t2 = newt[ix.kw_terms[k]]
+            if t2 >= 0 {
+                push(kwt, t2)
+            }
+        }
+        push(kws, len(kwt))
+        if nn != i {
+            swap(ix.doc_ids, nn, i)
+            ix.alive[nn] = true
+            for f in 0..nf {
+                ix.flen[nn * nf + f] = ix.flen[i * nf + f]
+                swap(ix.stored, nn * nf + f, i * nf + f)
+            }
+        }
+    }
+    while len(ix.doc_ids) > nlive {
+        let a = pop(ix.doc_ids)
+        let b = pop(ix.alive)
+    }
+    while len(ix.flen) > nlive * nf {
+        let a = pop(ix.flen)
+        let b = pop(ix.stored)
+    }
+    ix.kw_start = kws
+    ix.kw_terms = kwt
+    var ids: Map<i32> = std::map_new()
+    for i in 0..nlive {
+        let r = &ix.doc_ids[i]
+        let x = std::map_put(&mut ids, r, i)
+    }
+    ix.ids = ids
+    ix.dead = 0
+}
+
+// ---------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------
+
+/// One node of a parsed query. `kind` is 0 (matches nothing), 1 (term `terms[a]`), 2 (phrase of `terms[a..a+b]` at relative positions `tpos[a..a+b]`), 3 (prefix `terms[a]`), 4 (fuzzy `terms[a]` with at most `b` edits) or 5 (boolean, children `kids[a..a+b]`). `field` is a field number, or -1 for every text field. `occur` says how the node counts in its parent: 0 should, 1 must, 2 must not.
+pub struct QNode {
+    kind: i32,
+    field: i32,
+    occur: i32,
+    a: i32,
+    b: i32,
+}
+
+/// A parsed query: a tree of `QNode`s rooted at `root`.
+pub struct Query {
+    nodes: [QNode],
+    kids: [i32],
+    terms: [bytes],
+    tpos: [i32],
+    root: i32,
+}
+
+/// Why a query did not parse. `offset` in `ParseError` is the byte where the problem is.
+///   - `Empty`: there is nothing but white space;
+///   - `MissingTerm`: an operator, a field name or `(` is not followed by
+///     something to search for;
+///   - `UnexpectedClose`: a `)` without its `(`;
+///   - `MissingClose`: a `(` without its `)` (the offset is the `(`);
+///   - `UnterminatedPhrase`: a `"` without its closing `"`;
+///   - `UnknownField`: `name:` where the index has no field `name`;
+///   - `MisplacedOperator`: `AND` or `OR` with no clause before it, two
+///     operators in a row, or `+`/`-` not directly before a clause;
+///   - `BadWildcard`: `*` anywhere but at the end of a word, or a prefix
+///     that folds to more than one word;
+///   - `BadFuzzy`: `~` not followed by 0, 1, 2 or the end of the word, or
+///     on a phrase;
+///   - `TooComplex`: more than 32 nested parentheses, more than 1024
+///     clauses, or more than 65536 bytes.
+pub enum ParseErrorKind {
+    Empty,
+    MissingTerm,
+    UnexpectedClose,
+    MissingClose,
+    UnterminatedPhrase,
+    UnknownField,
+    MisplacedOperator,
+    BadWildcard,
+    BadFuzzy,
+    TooComplex,
+}
+
+/// A query parse error and where it is.
+pub struct ParseError {
+    kind: ParseErrorKind,
+    offset: i32,
+}
+
+/// Append a one-line description of a parse error, such as `unknown field at byte 4`.
+pub fn append_parse_error(out: &mut bytes, e: ParseError) {
+    match e.kind {
+        Empty => { std::append_str(out, "empty query") }
+        MissingTerm => { std::append_str(out, "missing search term") }
+        UnexpectedClose => { std::append_str(out, "unexpected )") }
+        MissingClose => { std::append_str(out, "( without )") }
+        UnterminatedPhrase => { std::append_str(out, "unterminated phrase") }
+        UnknownField => { std::append_str(out, "unknown field") }
+        MisplacedOperator => { std::append_str(out, "misplaced operator") }
+        BadWildcard => { std::append_str(out, "bad wildcard") }
+        BadFuzzy => { std::append_str(out, "bad fuzzy suffix") }
+        TooComplex => { std::append_str(out, "query too complex") }
+    }
+    std::append_str(out, " at byte ")
+    std::append_i64_decimal(out, e.offset as i64)
+}
+
+fn k_none() -> i32 {
+    return 0
+}
+
+fn k_term() -> i32 {
+    return 1
+}
+
+fn k_phrase() -> i32 {
+    return 2
+}
+
+fn k_prefix() -> i32 {
+    return 3
+}
+
+fn k_fuzzy() -> i32 {
+    return 4
+}
+
+fn k_bool() -> i32 {
+    return 5
+}
+
+// Parser state. Functions return a "packed" clause: node * 4 + modifier,
+// where the modifier is 0 (none), 1 (`+`) or 2 (`-` or NOT).
+struct Pz {
+    at: i32,
+    depth: i32,
+    nodes: i32,
+    failed: bool,
+    kind: ParseErrorKind,
+    eat: i32,
+}
+
+fn pfail(p: &mut Pz, k: ParseErrorKind, at: i32) {
+    if !p.failed {
+        p.failed = true
+        p.kind = k
+        p.eat = at
+    }
+}
+
+fn pfail_here(p: &mut Pz, k: ParseErrorKind) {
+    let at = p.at
+    pfail(p, k, at)
+}
+
+fn is_ws(c: u8) -> bool {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+fn skip_ws(src: &[u8], p: &mut Pz) {
+    while p.at < len(src) && is_ws(src[p.at]) {
+        p.at = p.at + 1
+    }
+}
+
+// A byte that may be part of a query word.
+fn word_byte(c: u8) -> bool {
+    return !is_ws(c) && c != '(' && c != ')' && c != '"' && c != ':' && c != '*' && c != '~'
+}
+
+fn kw_at(src: &[u8], at: i32, w: &str) -> bool {
+    let n = len(w)
+    if at + n > len(src) {
+        return false
+    }
+    for i in 0..n {
+        if src[at + i] != w[i] {
+            return false
+        }
+    }
+    if at + n == len(src) {
+        return true
+    }
+    let c = src[at + n]
+    return is_ws(c) || c == '(' || c == ')' || c == '"'
+}
+
+fn new_node(p: &mut Pz, q: &mut Query, kind: i32, field: i32, a: i32, b: i32) -> i32 {
+    p.nodes = p.nodes + 1
+    if p.nodes > 4096 {
+        pfail_here(p, ParseErrorKind::TooComplex)
+    }
+    push(q.nodes, QNode { kind: kind, field: field, occur: 0, a: a, b: b })
+    return len(q.nodes) - 1
+}
+
+// Build a boolean node from packed clauses; clauses without a modifier get
+// `plain` (0 should, 1 must). A single clause is passed up as it is.
+fn make_chain(p: &mut Pz, q: &mut Query, items: &[i32], plain: i32) -> i32 {
+    var kept: [i32] = seq_new()
+    for it in items {
+        if q.nodes[it >> 2].kind != k_none() {
+            push(kept, it)
+        }
+    }
+    if len(kept) == 0 {
+        return new_node(p, q, k_none(), -1, 0, 0) * 4
+    }
+    if len(kept) == 1 {
+        return kept[0]
+    }
+    if len(kept) > 1024 {
+        pfail_here(p, ParseErrorKind::TooComplex)
+    }
+    let start = len(q.kids)
+    for it in kept {
+        let node = it >> 2
+        let m = it & 3
+        var occ = plain
+        if m == 1 {
+            occ = 1
+        } else if m == 2 {
+            occ = 2
+        }
+        q.nodes[node].occur = occ
+        push(q.kids, node)
+    }
+    return new_node(p, q, k_bool(), -1, start, len(kept)) * 4
+}
+
+// A packed clause as a node: an excluded clause becomes "everything but".
+fn resolve(p: &mut Pz, q: &mut Query, packed: i32) -> i32 {
+    let node = packed >> 2
+    if (packed & 3) == 2 && q.nodes[node].kind != k_none() {
+        q.nodes[node].occur = 2
+        let start = len(q.kids)
+        push(q.kids, node)
+        return new_node(p, q, k_bool(), -1, start, 1)
+    }
+    return node
+}
+
+// Turn the text of a word or phrase into a node: kind 1 (word or phrase),
+// 3 (prefix) or 4 (fuzzy, `edits`).
+fn atom(ix: &mut Index, p: &mut Pz, q: &mut Query, field: i32, text: &[u8], kind: i32, edits: i32, at: i32) -> i32 {
+    if field >= 0 && ix.fields[field].keyword {
+        if len(text) == 0 {
+            return new_node(p, q, k_none(), field, 0, 0)
+        }
+        push(q.terms, std::clone_bytes(text))
+        push(q.tpos, 0)
+        let ti = len(q.terms) - 1
+        return new_node(p, q, kind, field, ti, edits)
+    }
+    var mode = 0
+    if kind == k_prefix() {
+        mode = mode_keep_stop() | mode_no_stem()
+    } else if kind == k_fuzzy() {
+        mode = mode_keep_stop()
+    }
+    var toks = tokens_new()
+    let e = analyze_mode(&mut ix.analyzer, text, &mut toks, mode, 0)
+    let n = token_count(&toks)
+    if n == 0 {
+        return new_node(p, q, k_none(), field, 0, 0)
+    }
+    if kind != k_term() && n > 1 {
+        if kind == k_prefix() {
+            pfail(p, ParseErrorKind::BadWildcard, at)
+        } else {
+            pfail(p, ParseErrorKind::BadFuzzy, at)
+        }
+        return new_node(p, q, k_none(), field, 0, 0)
+    }
+    let first = len(q.terms)
+    let p0 = toks.pos[0]
+    for i in 0..n {
+        push(q.terms, token_bytes(&toks, i))
+        push(q.tpos, toks.pos[i] - p0)
+    }
+    if n == 1 {
+        return new_node(p, q, kind, field, first, edits)
+    }
+    return new_node(p, q, k_phrase(), field, first, n)
+}
+
+fn p_primary(ix: &mut Index, src: &[u8], p: &mut Pz, q: &mut Query, field: i32) -> i32 {
+    skip_ws(src, p)
+    let n = len(src)
+    if p.failed {
+        return 0
+    }
+    if p.at >= n {
+        pfail_here(p, ParseErrorKind::MissingTerm)
+        return 0
+    }
+    let c = src[p.at]
+    if c == '(' {
+        if p.depth >= 32 {
+            pfail_here(p, ParseErrorKind::TooComplex)
+            return 0
+        }
+        let open = p.at
+        p.depth = p.depth + 1
+        p.at = p.at + 1
+        skip_ws(src, p)
+        if p.at >= n {
+            pfail(p, ParseErrorKind::MissingClose, open)
+            return 0
+        }
+        if src[p.at] == ')' {
+            pfail_here(p, ParseErrorKind::MissingTerm)
+            return 0
+        }
+        let packed = p_or(ix, src, p, q, field)
+        if p.failed {
+            return 0
+        }
+        skip_ws(src, p)
+        if p.at >= n || src[p.at] != ')' {
+            pfail(p, ParseErrorKind::MissingClose, open)
+            return 0
+        }
+        p.at = p.at + 1
+        p.depth = p.depth - 1
+        return resolve(p, q, packed)
+    }
+    if c == ')' {
+        pfail_here(p, ParseErrorKind::MissingTerm)
+        return 0
+    }
+    if kw_at(src, p.at, "AND") || kw_at(src, p.at, "OR") || kw_at(src, p.at, "NOT") || c == '+' || c == '-' {
+        pfail_here(p, ParseErrorKind::MisplacedOperator)
+        return 0
+    }
+    if c == '*' {
+        pfail_here(p, ParseErrorKind::BadWildcard)
+        return 0
+    }
+    if c == '~' {
+        pfail_here(p, ParseErrorKind::BadFuzzy)
+        return 0
+    }
+    if c == ':' {
+        pfail_here(p, ParseErrorKind::UnknownField)
+        return 0
+    }
+    if c == '"' {
+        let open = p.at
+        var close = open + 1
+        while close < n && src[close] != '"' {
+            close = close + 1
+        }
+        if close >= n {
+            pfail(p, ParseErrorKind::UnterminatedPhrase, open)
+            return 0
+        }
+        p.at = close + 1
+        if p.at < n && src[p.at] == '~' {
+            pfail_here(p, ParseErrorKind::BadFuzzy)
+            return 0
+        }
+        if p.at < n && src[p.at] == '*' {
+            pfail_here(p, ParseErrorKind::BadWildcard)
+            return 0
+        }
+        return atom(ix, p, q, field, src[open + 1:close], k_term(), 0, open)
+    }
+    let start = p.at
+    while p.at < n && word_byte(src[p.at]) {
+        p.at = p.at + 1
+    }
+    let wend = p.at
+    if p.at < n && src[p.at] == ':' {
+        let f = field_index(ix, src[start:wend])
+        if f < 0 {
+            pfail(p, ParseErrorKind::UnknownField, start)
+            return 0
+        }
+        p.at = p.at + 1
+        if p.at >= n || is_ws(src[p.at]) || src[p.at] == ')' {
+            pfail_here(p, ParseErrorKind::MissingTerm)
+            return 0
+        }
+        return p_primary(ix, src, p, q, f)
+    }
+    if p.at < n && src[p.at] == '*' {
+        p.at = p.at + 1
+        if p.at < n && !(is_ws(src[p.at]) || src[p.at] == ')' || src[p.at] == '(') {
+            pfail_here(p, ParseErrorKind::BadWildcard)
+            return 0
+        }
+        return atom(ix, p, q, field, src[start:wend], k_prefix(), 0, start)
+    }
+    if p.at < n && src[p.at] == '~' {
+        p.at = p.at + 1
+        var edits = 1
+        if p.at < n && src[p.at] >= '0' && src[p.at] <= '9' {
+            edits = (src[p.at] - '0') as i32
+            if edits > 2 {
+                pfail_here(p, ParseErrorKind::BadFuzzy)
+                return 0
+            }
+            p.at = p.at + 1
+        }
+        if p.at < n && !(is_ws(src[p.at]) || src[p.at] == ')' || src[p.at] == '(') {
+            pfail_here(p, ParseErrorKind::BadFuzzy)
+            return 0
+        }
+        return atom(ix, p, q, field, src[start:wend], k_fuzzy(), edits, start)
+    }
+    return atom(ix, p, q, field, src[start:wend], k_term(), 0, start)
+}
+
+fn p_unary(ix: &mut Index, src: &[u8], p: &mut Pz, q: &mut Query, field: i32) -> i32 {
+    skip_ws(src, p)
+    let n = len(src)
+    if p.at >= n {
+        pfail_here(p, ParseErrorKind::MissingTerm)
+        return 0
+    }
+    let c = src[p.at]
+    if c == '+' || c == '-' {
+        if p.at + 1 >= n || is_ws(src[p.at + 1]) || src[p.at + 1] == ')' {
+            pfail_here(p, ParseErrorKind::MisplacedOperator)
+            return 0
+        }
+        p.at = p.at + 1
+        let node = p_primary(ix, src, p, q, field)
+        if c == '+' {
+            return node * 4 + 1
+        }
+        return node * 4 + 2
+    }
+    if kw_at(src, p.at, "NOT") {
+        p.at = p.at + 3
+        skip_ws(src, p)
+        if p.at >= n || src[p.at] == ')' {
+            pfail_here(p, ParseErrorKind::MissingTerm)
+            return 0
+        }
+        let node = p_primary(ix, src, p, q, field)
+        return node * 4 + 2
+    }
+    return p_primary(ix, src, p, q, field) * 4
+}
+
+fn p_and(ix: &mut Index, src: &[u8], p: &mut Pz, q: &mut Query, field: i32) -> i32 {
+    var items: [i32] = seq_new()
+    push(items, p_unary(ix, src, p, q, field))
+    let n = len(src)
+    while !p.failed {
+        skip_ws(src, p)
+        if p.at >= n || src[p.at] == ')' || kw_at(src, p.at, "OR") {
+            break
+        }
+        if kw_at(src, p.at, "AND") {
+            p.at = p.at + 3
+            skip_ws(src, p)
+            if p.at >= n || src[p.at] == ')' {
+                pfail_here(p, ParseErrorKind::MissingTerm)
+                break
+            }
+            push(items, p_unary(ix, src, p, q, field))
+        } else if ix.default_and {
+            push(items, p_unary(ix, src, p, q, field))
+        } else {
+            break
+        }
+    }
+    if p.failed {
+        return 0
+    }
+    return make_chain(p, q, &items, 1)
+}
+
+fn p_or(ix: &mut Index, src: &[u8], p: &mut Pz, q: &mut Query, field: i32) -> i32 {
+    var items: [i32] = seq_new()
+    push(items, p_and(ix, src, p, q, field))
+    let n = len(src)
+    while !p.failed {
+        skip_ws(src, p)
+        if p.at >= n || src[p.at] == ')' {
+            break
+        }
+        if kw_at(src, p.at, "OR") {
+            p.at = p.at + 2
+            skip_ws(src, p)
+            if p.at >= n || src[p.at] == ')' {
+                pfail_here(p, ParseErrorKind::MissingTerm)
+                break
+            }
+            push(items, p_and(ix, src, p, q, field))
+        } else if !ix.default_and {
+            push(items, p_and(ix, src, p, q, field))
+        } else {
+            pfail_here(p, ParseErrorKind::MisplacedOperator)
+        }
+    }
+    if p.failed {
+        return 0
+    }
+    return make_chain(p, q, &items, 0)
+}
+
+fn query_new() -> Query {
+    return Query { nodes: seq_new(), kids: seq_new(), terms: seq_new(), tpos: seq_new(), root: -1 }
+}
+
+/// Parse a query for `ix` (field names and the analyzer come from it).
+///   - `word`: the word, analyzed like indexed text, in any text field. A
+///     word that analyzes to several terms (`e-mail`) is a phrase; a
+///     stopword matches nothing and is dropped from its clause.
+///   - `"several words"`: the words at consecutive positions in one field.
+///   - `pre*`: any indexed term starting with the folded, unstemmed `pre`.
+///   - `word~`, `word~1`, `word~2`: any indexed term within that many
+///     edits (default 1) of the word's term.
+///   - `name:clause`: the clause in field `name` only; `name:(...)` applies
+///     to a group. On a keyword field the value is taken as it is.
+///   - `a AND b`, `a OR b`, `NOT a`, `-a`, `+a`, `( ... )`. AND binds
+///     tighter than OR. Clauses side by side are joined by AND, or by OR
+///     when `ix.default_and` is false. In an OR group, `+a` makes `a`
+///     required. A group of only excluded clauses matches every document
+///     but those.
+pub fn parse(ix: &mut Index, text: &[u8]) -> Result<Query, ParseError> {
+    var q = query_new()
+    var p = Pz { at: 0, depth: 0, nodes: 0, failed: false, kind: ParseErrorKind::Empty, eat: 0 }
+    skip_ws(text, &mut p)
+    if p.at >= len(text) {
+        return Result::Err(ParseError { kind: ParseErrorKind::Empty, offset: 0 })
+    }
+    if len(text) > 65536 {
+        return Result::Err(ParseError { kind: ParseErrorKind::TooComplex, offset: 65536 })
+    }
+    let packed = p_or(ix, text, &mut p, &mut q, -1)
+    if !p.failed {
+        skip_ws(text, &mut p)
+        if p.at < len(text) {
+            if text[p.at] == ')' {
+                pfail_here(&mut p, ParseErrorKind::UnexpectedClose)
+            } else {
+                pfail_here(&mut p, ParseErrorKind::MisplacedOperator)
+            }
+        }
+    }
+    if p.failed {
+        return Result::Err(ParseError { kind: p.kind, offset: p.eat })
+    }
+    q.root = resolve(&mut p, &mut q, packed)
+    return Result::Ok(q)
+}
+
+/// `parse` for text.
+pub fn parse_str(ix: &mut Index, text: &str) -> Result<Query, ParseError> {
+    let b = std::bytes_from_str(text)
+    return parse(ix, &b)
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation
+// ---------------------------------------------------------------------------
+
+// Matching documents, ascending, with their scores.
+struct Hits {
+    docs: [i32],
+    sc: [f64],
+}
+
+fn hits_new() -> Hits {
+    return Hits { docs: seq_new(), sc: seq_new() }
+}
+
+// Union, scores added.
+fn h_or(a: &Hits, b: &Hits) -> Hits {
+    var o = hits_new()
+    var i = 0
+    var j = 0
+    let na = len(a.docs)
+    let nb = len(b.docs)
+    while i < na || j < nb {
+        if j >= nb || (i < na && a.docs[i] < b.docs[j]) {
+            push(o.docs, a.docs[i])
+            push(o.sc, a.sc[i])
+            i = i + 1
+        } else if i >= na || b.docs[j] < a.docs[i] {
+            push(o.docs, b.docs[j])
+            push(o.sc, b.sc[j])
+            j = j + 1
+        } else {
+            push(o.docs, a.docs[i])
+            push(o.sc, a.sc[i] + b.sc[j])
+            i = i + 1
+            j = j + 1
+        }
+    }
+    return o
+}
+
+// Intersection, scores added.
+fn h_and(a: &Hits, b: &Hits) -> Hits {
+    var o = hits_new()
+    var i = 0
+    var j = 0
+    while i < len(a.docs) && j < len(b.docs) {
+        if a.docs[i] < b.docs[j] {
+            i = i + 1
+        } else if b.docs[j] < a.docs[i] {
+            j = j + 1
+        } else {
+            push(o.docs, a.docs[i])
+            push(o.sc, a.sc[i] + b.sc[j])
+            i = i + 1
+            j = j + 1
+        }
+    }
+    return o
+}
+
+// The documents of `a`, adding `b`'s score where `b` matches too.
+fn h_opt(a: &Hits, b: &Hits) -> Hits {
+    var o = hits_new()
+    var j = 0
+    for i in 0..len(a.docs) {
+        let d = a.docs[i]
+        while j < len(b.docs) && b.docs[j] < d {
+            j = j + 1
+        }
+        push(o.docs, d)
+        if j < len(b.docs) && b.docs[j] == d {
+            push(o.sc, a.sc[i] + b.sc[j])
+        } else {
+            push(o.sc, a.sc[i])
+        }
+    }
+    return o
+}
+
+// The documents of `a` that `b` does not have.
+fn h_not(a: &Hits, b: &Hits) -> Hits {
+    var o = hits_new()
+    var j = 0
+    for i in 0..len(a.docs) {
+        let d = a.docs[i]
+        while j < len(b.docs) && b.docs[j] < d {
+            j = j + 1
+        }
+        if j < len(b.docs) && b.docs[j] == d {
+            continue
+        }
+        push(o.docs, d)
+        push(o.sc, a.sc[i])
+    }
+    return o
+}
+
+fn h_all(ix: &Index) -> Hits {
+    var o = hits_new()
+    for d in 0..len(ix.alive) {
+        if ix.alive[d] {
+            push(o.docs, d)
+            push(o.sc, 0.0)
+        }
+    }
+    return o
+}
+
+// Sort unordered hits by document, adding the scores of repeated documents
+// in their order.
+fn h_norm(h: &Hits) -> Hits {
+    var keys: [i64] = seq_new()
+    for d in h.docs {
+        push(keys, d as i64)
+    }
+    var order = std::index_order(len(h.docs))
+    std::sort_order_by_i64(&mut order, &keys, false)
+    var o = hits_new()
+    for k in order {
+        let d = h.docs[k]
+        let n = len(o.docs)
+        if n > 0 && o.docs[n - 1] == d {
+            o.sc[n - 1] = o.sc[n - 1] + h.sc[k]
+        } else {
+            push(o.docs, d)
+            push(o.sc, h.sc[k])
+        }
+    }
+    return o
+}
+
+fn eff_k1(ix: &Index) -> f64 {
+    if ix.k1 >= 0.0 && ix.k1 <= 1000000.0 {
+        return ix.k1
+    }
+    return 1.2
+}
+
+fn eff_b(ix: &Index) -> f64 {
+    if ix.b >= 0.0 && ix.b <= 1.0 {
+        return ix.b
+    }
+    return 0.75
+}
+
+fn avgdl(ix: &Index, f: i32) -> f64 {
+    if ix.live <= 0 {
+        return 1.0
+    }
+    return (ix.flen_total[f] as f64) / (ix.live as f64)
+}
+
+// Append the BM25 hits of term `t` (of field `f`) to `out`, which stays
+// sorted if it was empty.
+fn term_hits(ix: &Index, t: i32, f: i32, out: &mut Hits) {
+    var docs: [i32] = seq_new()
+    var tfs: [i32] = seq_new()
+    decode_term(ix, t, &mut docs, &mut tfs)
+    let df = len(docs)
+    if df == 0 {
+        return
+    }
+    let idf = bm25_idf(ix.live as i64, df as i64)
+    let avg = avgdl(ix, f)
+    let k1 = eff_k1(ix)
+    let b = eff_b(ix)
+    let boost = ix.fields[f].boost
+    let nf = len(ix.fields)
+    for i in 0..df {
+        let d = docs[i]
+        let dl = ix.flen[d * nf + f] as f64
+        push(out.docs, d)
+        push(out.sc, boost * bm25_term(idf, tfs[i] as f64, dl, avg, k1, b))
+    }
+}
+
+fn term_id(ix: &Index, f: i32, term: &[u8]) -> i32 {
+    var key: bytes = seq_new()
+    push(key, f as u8)
+    std::append_bytes(&mut key, term)
+    return std::map_index(&ix.dict, &key)
+}
+
+// The fields a node searches: its own, or every text field.
+fn node_fields(ix: &Index, field: i32) -> [i32] {
+    var fs: [i32] = seq_new()
+    if field >= 0 {
+        push(fs, field)
+        return fs
+    }
+    for f in 0..len(ix.fields) {
+        if !ix.fields[f].keyword {
+            push(fs, f)
+        }
+    }
+    return fs
+}
+
+fn phrase_hits(ix: &Index, q: &Query, first: i32, count: i32, f: i32) -> Hits {
+    var o = hits_new()
+    var tids: [i32] = seq_new()
+    for i in 0..count {
+        let t = term_id(ix, f, &q.terms[first + i])
+        if t < 0 {
+            return o
+        }
+        push(tids, t)
+    }
+    var dd: [i32] = seq_new()
+    var tf: [i32] = seq_new()
+    var pst: [i32] = seq_new()
+    var ps: [i32] = seq_new()
+    var dstart: [i32] = seq_new()
+    for i in 0..count {
+        push(dstart, len(dd))
+        decode_term_pos(ix, tids[i], &mut dd, &mut tf, &mut pst, &mut ps)
+    }
+    push(dstart, len(dd))
+    var idf = 0.0
+    for i in 0..count {
+        idf = idf + bm25_idf(ix.live as i64, (dstart[i + 1] - dstart[i]) as i64)
+    }
+    var cur: [i32] = seq_new()
+    var pp: [i32] = seq_new()
+    for i in 0..count {
+        push(cur, dstart[i])
+        push(pp, 0)
+    }
+    let avg = avgdl(ix, f)
+    let k1 = eff_k1(ix)
+    let b = eff_b(ix)
+    let boost = ix.fields[f].boost
+    let nf = len(ix.fields)
+    for e0 in dstart[0]..dstart[1] {
+        let doc = dd[e0]
+        var ok = true
+        var done = false
+        for i in 1..count {
+            while cur[i] < dstart[i + 1] && dd[cur[i]] < doc {
+                cur[i] = cur[i] + 1
+            }
+            if cur[i] >= dstart[i + 1] {
+                done = true
+                ok = false
+                break
+            }
+            if dd[cur[i]] != doc {
+                ok = false
+                break
+            }
+        }
+        if done {
+            break
+        }
+        if !ok {
+            continue
+        }
+        for i in 1..count {
+            pp[i] = pst[cur[i]]
+        }
+        var freq = 0
+        for k in 0..tf[e0] {
+            let base = ps[pst[e0] + k] - q.tpos[first]
+            var m = true
+            for i in 1..count {
+                let target = base + q.tpos[first + i]
+                let e = cur[i]
+                let hi = pst[e] + tf[e]
+                while pp[i] < hi && ps[pp[i]] < target {
+                    pp[i] = pp[i] + 1
+                }
+                if pp[i] >= hi || ps[pp[i]] != target {
+                    m = false
+                    break
+                }
+            }
+            if m {
+                freq = freq + 1
+            }
+        }
+        if freq > 0 {
+            let dl = ix.flen[doc * nf + f] as f64
+            push(o.docs, doc)
+            push(o.sc, boost * bm25_term(idf, freq as f64, dl, avg, k1, b))
+        }
+    }
+    return o
+}
+
+fn ensure_sorted(ix: &mut Index) {
+    if ix.sorted_ok && len(ix.sorted) == std::map_len(&ix.dict) {
+        return
+    }
+    var order = std::index_order(std::map_len(&ix.dict))
+    std::sort_order_by_bytes(&mut order, &ix.dict.keys, false)
+    ix.sorted = order
+    ix.sorted_ok = true
+}
+
+fn max_exp(ix: &Index) -> i32 {
+    if ix.max_expansions < 1 {
+        return 1
+    }
+    return ix.max_expansions
+}
+
+// The terms of field `f` that start with `prefix`, in byte order, at most
+// `max_expansions` of them. Needs `ensure_sorted` first.
+fn prefix_terms(ix: &Index, f: i32, prefix: &[u8], out: &mut [i32]) {
+    var key: bytes = seq_new()
+    push(key, f as u8)
+    std::append_bytes(&mut key, prefix)
+    let nk = len(key)
+    var lo = 0
+    var hi = len(ix.sorted)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let k = &ix.dict.keys[ix.sorted[mid]]
+        if std::bytes_cmp(k, &key) < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let cap = max_exp(ix)
+    var i = lo
+    while i < len(ix.sorted) && len(out) < cap {
+        let t = ix.sorted[i]
+        let k = &ix.dict.keys[t]
+        if len(k) < nk || !std::bytes_eq(k[0:nk], &key) {
+            break
+        }
+        push(out, t)
+        i = i + 1
+    }
+}
+
+// The terms of field `f` within `edits` edits of `term`: the closest
+// `max_expansions` of them, ties in term order.
+fn fuzzy_terms(ix: &Index, f: i32, term: &[u8], edits: i32, out: &mut [i32]) {
+    var ca: [i32] = seq_new()
+    if !decode_all(term, &mut ca) {
+        clear_i32(&mut ca)
+        for x in term {
+            push(ca, x as i32)
+        }
+    }
+    let la = len(ca)
+    var cb: [i32] = seq_new()
+    var found: [i32] = seq_new()
+    var dist: [i64] = seq_new()
+    var r1: [i32] = seq_new()
+    var r2: [i32] = seq_new()
+    for t in 0..std::map_len(&ix.dict) {
+        let k = &ix.dict.keys[t]
+        if len(k) == 0 || (k[0] as i32) != f {
+            continue
+        }
+        let nb = len(k) - 1
+        if nb + edits < la || nb > 4 * (la + edits) {
+            continue
+        }
+        clear_i32(&mut cb)
+        let body = k[1:]
+        if !decode_all(body, &mut cb) {
+            clear_i32(&mut cb)
+            for x in body {
+                push(cb, x as i32)
+            }
+        }
+        let d = lev_cps(&ca, &cb, edits, &mut r1, &mut r2)
+        if d <= edits {
+            push(found, t)
+            push(dist, d as i64)
+        }
+    }
+    var order = std::index_order(len(found))
+    std::sort_order_by_i64(&mut order, &dist, false)
+    let cap = max_exp(ix)
+    for k in order {
+        if len(out) >= cap {
+            break
+        }
+        push(out, found[k])
+    }
+}
+
+fn eval(ix: &Index, q: &Query, node: i32) -> Hits {
+    let nd = q.nodes[node]
+    var acc = hits_new()
+    if nd.kind == k_none() {
+        return acc
+    }
+    if nd.kind == k_bool() {
+        var have_must = false
+        var res = hits_new()
+        for i in 0..nd.b {
+            let kid = q.kids[nd.a + i]
+            if q.nodes[kid].occur == 1 {
+                let h = eval(ix, q, kid)
+                if !have_must {
+                    res = h
+                    have_must = true
+                } else {
+                    res = h_and(&res, &h)
+                }
+                if len(res.docs) == 0 {
+                    return res
+                }
+            }
+        }
+        if have_must {
+            for i in 0..nd.b {
+                let kid = q.kids[nd.a + i]
+                if q.nodes[kid].occur == 0 {
+                    let h = eval(ix, q, kid)
+                    res = h_opt(&res, &h)
+                }
+            }
+        } else {
+            var any = false
+            for i in 0..nd.b {
+                let kid = q.kids[nd.a + i]
+                if q.nodes[kid].occur == 0 {
+                    let h = eval(ix, q, kid)
+                    res = h_or(&res, &h)
+                    any = true
+                }
+            }
+            if !any {
+                res = h_all(ix)
+            }
+        }
+        for i in 0..nd.b {
+            let kid = q.kids[nd.a + i]
+            if q.nodes[kid].occur == 2 && len(res.docs) > 0 {
+                let h = eval(ix, q, kid)
+                res = h_not(&res, &h)
+            }
+        }
+        return res
+    }
+    let fs = node_fields(ix, nd.field)
+    for f in fs {
+        if nd.kind == k_term() {
+            let t = term_id(ix, f, &q.terms[nd.a])
+            if t >= 0 {
+                var h = hits_new()
+                term_hits(ix, t, f, &mut h)
+                acc = h_or(&acc, &h)
+            }
+        } else if nd.kind == k_phrase() {
+            let h = phrase_hits(ix, q, nd.a, nd.b, f)
+            acc = h_or(&acc, &h)
+        } else {
+            var ts: [i32] = seq_new()
+            if nd.kind == k_prefix() {
+                prefix_terms(ix, f, &q.terms[nd.a], &mut ts)
+            } else {
+                fuzzy_terms(ix, f, &q.terms[nd.a], nd.b, &mut ts)
+            }
+            var h = hits_new()
+            for t in ts {
+                term_hits(ix, t, f, &mut h)
+            }
+            let hn = h_norm(&h)
+            acc = h_or(&acc, &hn)
+        }
+    }
+    return acc
+}
+
+/// Search results. `total` is the number of matching documents and `matches` all of them, ascending; `docs` and `scores` are the requested page, best first (ties go to the lower document number, that is the document added earlier).
+pub struct Results {
+    total: i32,
+    docs: [i32],
+    scores: [f64],
+    matches: [i32],
+}
+
+// Whether hit `i` ranks below hit `j`.
+fn worse(h: &Hits, i: i32, j: i32) -> bool {
+    if h.sc[i] != h.sc[j] {
+        return h.sc[i] < h.sc[j]
+    }
+    return h.docs[i] > h.docs[j]
+}
+
+fn sift_down(h: &Hits, heap: &mut [i32], at: i32) {
+    var i = at
+    let n = len(heap)
+    while true {
+        let l = 2 * i + 1
+        if l >= n {
+            return
+        }
+        var c = l
+        if l + 1 < n && worse(h, heap[l + 1], heap[l]) {
+            c = l + 1
+        }
+        if worse(h, heap[c], heap[i]) {
+            swap(heap, c, i)
+            i = c
+        } else {
+            return
+        }
+    }
+}
+
+// The indices of the best `k` hits, best first (a heap of the k best).
+fn top_k(h: &Hits, k: i32) -> [i32] {
+    var heap: [i32] = seq_new()
+    if k <= 0 {
+        return heap
+    }
+    for i in 0..len(h.docs) {
+        if len(heap) < k {
+            push(heap, i)
+            var c = len(heap) - 1
+            while c > 0 {
+                let par = (c - 1) / 2
+                if worse(h, heap[c], heap[par]) {
+                    swap(heap, c, par)
+                    c = par
+                } else {
+                    break
+                }
+            }
+        } else if worse(h, heap[0], i) {
+            heap[0] = i
+            sift_down(h, &mut heap, 0)
+        }
+    }
+    var out: [i32] = seq_new()
+    for i in 0..len(heap) {
+        push(out, 0)
+    }
+    var n = len(heap)
+    while n > 0 {
+        out[n - 1] = heap[0]
+        swap(heap, 0, n - 1)
+        let x = pop(heap)
+        sift_down(h, &mut heap, 0)
+        n = n - 1
+    }
+    return out
+}
+
+fn has_kind(q: &Query, kind: i32) -> bool {
+    for nd in q.nodes {
+        if nd.kind == kind {
+            return true
+        }
+    }
+    return false
+}
+
+/// Run a query and return results `offset` to `offset + limit` (negative values count as 0).
+pub fn search(ix: &mut Index, q: &Query, offset: i32, limit: i32) -> Results {
+    if has_kind(q, k_prefix()) {
+        ensure_sorted(ix)
+    }
+    var h = hits_new()
+    if q.root >= 0 && q.root < len(q.nodes) {
+        h = eval(ix, q, q.root)
+    }
+    var off = offset
+    if off < 0 {
+        off = 0
+    }
+    var lim = limit
+    if lim < 0 {
+        lim = 0
+    }
+    let total = len(h.docs)
+    var k = (off as i64) + (lim as i64)
+    if k > (total as i64) {
+        k = total as i64
+    }
+    let best = top_k(&h, k as i32)
+    var r = Results { total: total, docs: seq_new(), scores: seq_new(), matches: seq_new() }
+    var i = off
+    while i < len(best) {
+        let at = best[i]
+        push(r.docs, h.docs[at])
+        push(r.scores, h.sc[at])
+        i = i + 1
+    }
+    for d in h.docs {
+        push(r.matches, d)
+    }
+    return r
+}
+
+/// Parse `text` and search with it (see `parse` and `search`).
+pub fn search_str(ix: &mut Index, text: &str, offset: i32, limit: i32) -> Result<Results, ParseError> {
+    let q = parse_str(ix, text)?
+    return Result::Ok(search(ix, &q, offset, limit))
+}
+
+/// Facet counts: `values[i]` is held by `counts[i]` documents.
+pub struct Facets {
+    values: [bytes],
+    counts: [i64],
+}
+
+/// Count the values of keyword field `field` over all the matching documents of `r`, most frequent first (ties in byte order), at most `max` of them. Empty when `field` is not a keyword field.
+pub fn facets(ix: &Index, r: &Results, field: &str, max: i32) -> Facets {
+    var o = Facets { values: seq_new(), counts: seq_new() }
+    let f = field_index_str(ix, field)
+    if f < 0 || !ix.fields[f].keyword {
+        return o
+    }
+    var m = std::byte_map_new()
+    for d in r.matches {
+        if !is_live(ix, d) || d + 1 >= len(ix.kw_start) {
+            continue
+        }
+        for k in ix.kw_start[d]..ix.kw_start[d + 1] {
+            let key = &ix.dict.keys[ix.kw_terms[k]]
+            if len(key) > 0 && (key[0] as i32) == f {
+                let x = std::byte_map_add(&mut m, key[1:], 1)
+            }
+        }
+    }
+    var order = std::index_order(std::byte_map_len(&m))
+    std::sort_order_by_bytes(&mut order, &m.keys, false)
+    std::sort_order_by_i64(&mut order, &m.values, true)
+    for i in order {
+        if len(o.values) >= max {
+            break
+        }
+        push(o.values, std::clone_bytes(&m.keys[i]))
+        push(o.counts, m.values[i])
+    }
+    return o
+}
+
+// ---------------------------------------------------------------------------
+// Highlighting
+// ---------------------------------------------------------------------------
+
+fn tok_slice_eq(toks: &Tokens, j: i32, t: &[u8]) -> bool {
+    let s = token_start(toks, j)
+    let e = token_end(toks, j)
+    return std::bytes_eq(toks.text[s:e], t)
+}
+
+// Mark the tokens that the query's positive clauses match in field `f`.
+fn hl_mark(q: &Query, node: i32, f: i32, toks: &Tokens, marks: &mut [bool]) {
+    let nd = q.nodes[node]
+    if nd.kind == k_bool() {
+        for i in 0..nd.b {
+            let kid = q.kids[nd.a + i]
+            if q.nodes[kid].occur != 2 {
+                hl_mark(q, kid, f, toks, marks)
+            }
+        }
+        return
+    }
+    if nd.kind == k_none() || (nd.field >= 0 && nd.field != f) {
+        return
+    }
+    let n = token_count(toks)
+    if nd.kind == k_phrase() {
+        let a = nd.a
+        for j in 0..n {
+            if !tok_slice_eq(toks, j, &q.terms[a]) {
+                continue
+            }
+            let base = toks.pos[j] - q.tpos[a]
+            var idxs: [i32] = seq_new()
+            push(idxs, j)
+            var ok = true
+            for i in 1..nd.b {
+                let target = base + q.tpos[a + i]
+                var k = j + 1
+                var hit = -1
+                while k < n && toks.pos[k] <= target {
+                    if toks.pos[k] == target && tok_slice_eq(toks, k, &q.terms[a + i]) {
+                        hit = k
+                        break
+                    }
+                    k = k + 1
+                }
+                if hit < 0 {
+                    ok = false
+                    break
+                }
+                push(idxs, hit)
+            }
+            if ok {
+                for k in idxs {
+                    marks[k] = true
+                }
+            }
+        }
+        return
+    }
+    let t = &q.terms[nd.a]
+    let nt = len(t)
+    for j in 0..n {
+        let s = token_start(toks, j)
+        let e = token_end(toks, j)
+        let tok = toks.text[s:e]
+        var m = false
+        if nd.kind == k_term() {
+            m = std::bytes_eq(tok, t)
+        } else if nd.kind == k_prefix() {
+            m = len(tok) >= nt && std::bytes_eq(tok[0:nt], t)
+        } else if nd.kind == k_fuzzy() {
+            m = levenshtein(tok, t, nd.b) <= nd.b
+        }
+        if m {
+            marks[j] = true
+        }
+    }
+}
+
+/// The byte ranges of the words in stored text field `field` of live document `doc` that the query's clauses (all but excluded ones) match, as start, end pairs in order. Empty for a keyword field, a field that is not stored, or a document that is not live.
+pub fn match_offsets(ix: &mut Index, q: &Query, doc: i32, field: &str) -> [i32] {
+    var out: [i32] = seq_new()
+    let f = field_index_str(ix, field)
+    if f < 0 || !is_live(ix, doc) {
+        return out
+    }
+    if ix.fields[f].keyword || !ix.fields[f].stored {
+        return out
+    }
+    let nf = len(ix.fields)
+    let text = std::clone_bytes(&ix.stored[doc * nf + f])
+    var toks = tokens_new()
+    let e = analyze_mode(&mut ix.analyzer, &text, &mut toks, mode_ngrams(), 0)
+    var marks: [bool] = seq_new()
+    for j in 0..token_count(&toks) {
+        push(marks, false)
+    }
+    if q.root >= 0 && q.root < len(q.nodes) {
+        hl_mark(q, q.root, f, &toks, &mut marks)
+    }
+    for j in 0..token_count(&toks) {
+        if marks[j] {
+            let n = len(out)
+            if n >= 2 && out[n - 2] == toks.src_start[j] {
+                continue
+            }
+            push(out, toks.src_start[j])
+            push(out, toks.src_end[j])
+        }
+    }
+    return out
+}
+
+/// A passage of about `width` bytes (at least 16) of stored text field `field` of document `doc`, chosen to hold as many matches as it can, with each match between `pre` and `post`. Line breaks and tabs become spaces, and `...` marks text cut at either end. Empty when `match_offsets` would find no text.
+pub fn snippet(ix: &mut Index, q: &Query, doc: i32, field: &str, width: i32, pre: &str, post: &str) -> bytes {
+    var out: bytes = seq_new()
+    let f = field_index_str(ix, field)
+    if f < 0 || !is_live(ix, doc) || ix.fields[f].keyword || !ix.fields[f].stored {
+        return out
+    }
+    let offs = match_offsets(ix, q, doc, field)
+    let nf = len(ix.fields)
+    let text = std::clone_bytes(&ix.stored[doc * nf + f])
+    let n = len(text)
+    var w = width
+    if w < 16 {
+        w = 16
+    }
+    let nm = len(offs) / 2
+    var start = 0
+    var end = n
+    if n > w {
+        if nm == 0 {
+            end = w
+        } else {
+            var bi = 0
+            var bc = 0
+            for i in 0..nm {
+                var c = 0
+                var j = i
+                while j < nm && offs[2 * j + 1] <= offs[2 * i] + w {
+                    c = c + 1
+                    j = j + 1
+                }
+                if c > bc {
+                    bc = c
+                    bi = i
+                }
+            }
+            start = offs[2 * bi] - w / 5
+            if start < 0 {
+                start = 0
+            }
+            end = start + w
+            if end > n {
+                end = n
+                start = n - w
+            }
+        }
+        while start > 0 && (text[start] & 192) == 128 {
+            start = start - 1
+        }
+        while end < n && (text[end] & 192) == 128 {
+            end = end + 1
+        }
+        if start > 0 && !is_ws(text[start - 1]) {
+            var k = start
+            while k < end && k < start + 24 && !is_ws(text[k]) {
+                k = k + 1
+            }
+            var clear = k < end && is_ws(text[k])
+            for i in 0..nm {
+                if offs[2 * i] >= start && offs[2 * i] < k {
+                    clear = false
+                }
+            }
+            if clear {
+                start = k + 1
+            }
+        }
+        if end < n && !is_ws(text[end]) {
+            var k = end
+            while k > start && k > end - 24 && !is_ws(text[k - 1]) {
+                k = k - 1
+            }
+            var clear = k > start
+            for i in 0..nm {
+                if offs[2 * i + 1] > k && offs[2 * i + 1] <= end {
+                    clear = false
+                }
+            }
+            if clear {
+                end = k
+                while end > start && is_ws(text[end - 1]) {
+                    end = end - 1
+                }
+            }
+        }
+    }
+    if start > 0 {
+        std::append_str(&mut out, "...")
+    }
+    var m = 0
+    while m < nm && offs[2 * m] < start {
+        m = m + 1
+    }
+    var i = start
+    var open_end = -1
+    while i < end {
+        if open_end < 0 && m < nm && offs[2 * m] == i {
+            if offs[2 * m + 1] <= end {
+                std::append_str(&mut out, pre)
+                open_end = offs[2 * m + 1]
+            }
+            m = m + 1
+        }
+        let c = text[i]
+        if c == '\n' || c == '\r' || c == '\t' {
+            push(out, ' ')
+        } else {
+            push(out, c)
+        }
+        i = i + 1
+        if open_end == i {
+            std::append_str(&mut out, post)
+            open_end = -1
+        }
+    }
+    if end < n {
+        std::append_str(&mut out, "...")
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Saving and loading
+// ---------------------------------------------------------------------------
+
+/// Why `save` or `load` failed.
+///   - `Io(errno)`: the operating system refused (22 for a path with a NUL
+///     byte, 5 for a failed write);
+///   - `BadMagic`: the data is not a Kaolin index;
+///   - `UnsupportedVersion`: a Kaolin index of another format version;
+///   - `BadChecksum`: the CRC-32 does not match: the file is damaged;
+///   - `Truncated`: the data ends early;
+///   - `Corrupt`: the checksum matches but the contents are inconsistent.
+pub enum StoreError {
+    Io(i32),
+    BadMagic,
+    UnsupportedVersion,
+    BadChecksum,
+    Truncated,
+    Corrupt,
+}
+
+/// Append a one-line description of a store error.
+pub fn append_store_error(out: &mut bytes, e: StoreError) {
+    match e {
+        Io(code) => {
+            std::append_str(out, "input/output error ")
+            std::append_i64_decimal(out, code as i64)
+        }
+        BadMagic => { std::append_str(out, "not a kaolin index") }
+        UnsupportedVersion => { std::append_str(out, "unsupported index version") }
+        BadChecksum => { std::append_str(out, "checksum mismatch") }
+        Truncated => { std::append_str(out, "index file truncated") }
+        Corrupt => { std::append_str(out, "index file corrupt") }
+    }
+}
+
+fn magic() -> str {
+    return "KAOLINIX"
+}
+
+fn w_blob(out: &mut bytes, b: &[u8]) {
+    w_var(out, len(b) as i64)
+    std::append_bytes(out, b)
+}
+
+fn w_f64(out: &mut bytes, x: f64) {
+    var t: bytes = seq_new()
+    std::append_f64(&mut t, x)
+    w_blob(out, &t)
+}
+
+fn w_flag(out: &mut bytes, b: bool) {
+    if b {
+        push(out, 1)
+    } else {
+        push(out, 0)
+    }
+}
+
+fn w_u32(out: &mut bytes, v: i64) {
+    push(out, (v & 255) as u8)
+    push(out, ((v >> 8) & 255) as u8)
+    push(out, ((v >> 16) & 255) as u8)
+    push(out, ((v >> 24) & 255) as u8)
+}
+
+fn clamp_nonneg(v: i32) -> i64 {
+    if v < 0 {
+        return 0
+    }
+    return v as i64
+}
+
+/// The whole index as bytes in the format `save` writes: the magic `KAOLINIX`, a 4-byte format version (1), the contents as varints and length-prefixed bytes, and a CRC-32 of everything before it.
+pub fn save_bytes(ix: &Index) -> bytes {
+    var out: bytes = seq_new()
+    std::append_str(&mut out, &magic())
+    w_u32(&mut out, 1)
+    w_f64(&mut out, eff_k1(ix))
+    w_f64(&mut out, eff_b(ix))
+    w_flag(&mut out, ix.default_and)
+    w_var(&mut out, clamp_nonneg(ix.max_expansions))
+    let a = &ix.analyzer
+    w_flag(&mut out, a.lowercase)
+    w_flag(&mut out, a.fold_accents)
+    w_flag(&mut out, a.stem)
+    w_var(&mut out, clamp_nonneg(a.min_token_bytes))
+    w_var(&mut out, clamp_nonneg(a.max_token_bytes))
+    w_var(&mut out, clamp_nonneg(a.ngram_min))
+    w_var(&mut out, clamp_nonneg(a.ngram_max))
+    let ns = std::byte_map_len(&a.stopwords)
+    w_var(&mut out, ns as i64)
+    for i in 0..ns {
+        w_blob(&mut out, &a.stopwords.keys[i])
+    }
+    let nf = len(ix.fields)
+    w_var(&mut out, nf as i64)
+    for f in 0..nf {
+        let fd = &ix.fields[f]
+        w_blob(&mut out, &fd.name)
+        w_f64(&mut out, fd.boost)
+        w_flag(&mut out, fd.keyword)
+        w_flag(&mut out, fd.stored)
+    }
+    let nd = len(ix.doc_ids)
+    w_var(&mut out, nd as i64)
+    for d in 0..nd {
+        w_blob(&mut out, &ix.doc_ids[d])
+        w_flag(&mut out, ix.alive[d])
+        for f in 0..nf {
+            w_var(&mut out, clamp_nonneg(ix.flen[d * nf + f]))
+            if ix.fields[f].stored {
+                w_blob(&mut out, &ix.stored[d * nf + f])
+            }
+        }
+        let k0 = ix.kw_start[d]
+        let k1 = ix.kw_start[d + 1]
+        w_var(&mut out, (k1 - k0) as i64)
+        for k in k0..k1 {
+            w_var(&mut out, ix.kw_terms[k] as i64)
+        }
+    }
+    let nt = len(ix.posts)
+    w_var(&mut out, nt as i64)
+    for t in 0..nt {
+        w_blob(&mut out, &ix.dict.keys[t])
+        w_blob(&mut out, &ix.posts[t])
+    }
+    let c = crc32(&out)
+    w_u32(&mut out, c)
+    return out
+}
+
+fn r_flag(d: &[u8], r: &mut Rd) -> bool {
+    let v = r_var(d, r)
+    if v > 1 {
+        r.bad = true
+    }
+    return v == 1
+}
+
+fn r_int(d: &[u8], r: &mut Rd, max: i64) -> i32 {
+    let v = r_var(d, r)
+    if v > max {
+        r.bad = true
+        return 0
+    }
+    return v as i32
+}
+
+fn r_blob(d: &[u8], r: &mut Rd, out: &mut bytes) {
+    let l = r_var(d, r)
+    if r.bad {
+        return
+    }
+    if l > ((len(d) - r.at) as i64) {
+        r.bad = true
+        return
+    }
+    let e = r.at + (l as i32)
+    std::append_byte_slice(out, d[r.at:e])
+    r.at = e
+}
+
+fn r_f64(d: &[u8], r: &mut Rd) -> f64 {
+    var t: bytes = seq_new()
+    r_blob(d, r, &mut t)
+    if r.bad {
+        return 0.0
+    }
+    match std::parse_f64(&t) {
+        Some(x) => { return x }
+        None => {
+            r.bad = true
+            return 0.0
+        }
+    }
+}
+
+fn u32_at(d: &[u8], at: i32) -> i64 {
+    return (d[at] as i64) | ((d[at + 1] as i64) << 8) | ((d[at + 2] as i64) << 16) | ((d[at + 3] as i64) << 24)
+}
+
+// Check one posting list: documents ascending and below `nd`, frequencies
+// at least 1, positions strictly ascending. Returns the entry count, or -1.
+fn check_posts(p: &[u8], nd: i32, out_last: &mut [i32]) -> i32 {
+    var r = Rd { at: 0, bad: false }
+    var doc: i64 = 0
+    var count = 0
+    while r.at < len(p) {
+        let delta = r_var(p, &mut r)
+        let tf = r_var(p, &mut r)
+        if r.bad || tf < 1 || tf > (len(p) as i64) {
+            return -1
+        }
+        if count > 0 && delta < 1 {
+            return -1
+        }
+        doc = doc + delta
+        if doc >= (nd as i64) {
+            return -1
+        }
+        var pos: i64 = 0
+        for k in 0..(tf as i32) {
+            let pd = r_var(p, &mut r)
+            if r.bad || (k > 0 && pd < 1) {
+                return -1
+            }
+            pos = pos + pd
+            if pos > 2147483647 {
+                return -1
+            }
+        }
+        count = count + 1
+    }
+    push(out_last, doc as i32)
+    return count
+}
+
+/// Rebuild an index from the bytes of `save_bytes`. Every length, count and posting list is checked, so damaged or hostile data gives an error, never a trap.
+pub fn load_bytes(data: &[u8]) -> Result<Index, StoreError> {
+    let n = len(data)
+    let mg = magic()
+    for i in 0..8 {
+        if i >= n {
+            return Result::Err(StoreError::Truncated)
+        }
+        if data[i] != mg[i] {
+            return Result::Err(StoreError::BadMagic)
+        }
+    }
+    if n < 16 {
+        return Result::Err(StoreError::Truncated)
+    }
+    if u32_at(data, 8) != 1 {
+        return Result::Err(StoreError::UnsupportedVersion)
+    }
+    let body = data[0:n - 4]
+    if crc32(body) != u32_at(data, n - 4) {
+        return Result::Err(StoreError::BadChecksum)
+    }
+    var r = Rd { at: 12, bad: false }
+    let k1 = r_f64(body, &mut r)
+    let b = r_f64(body, &mut r)
+    let dand = r_flag(body, &mut r)
+    let maxe = r_int(body, &mut r, 2147483647)
+    var a = analyzer_english()
+    a.lowercase = r_flag(body, &mut r)
+    a.fold_accents = r_flag(body, &mut r)
+    a.stem = r_flag(body, &mut r)
+    a.min_token_bytes = r_int(body, &mut r, 1048576)
+    a.max_token_bytes = r_int(body, &mut r, 1048576)
+    a.ngram_min = r_int(body, &mut r, 1048576)
+    a.ngram_max = r_int(body, &mut r, 1048576)
+    var sw = std::byte_map_new()
+    let ns = r_int(body, &mut r, 2147483647)
+    if r.bad {
+        return Result::Err(StoreError::Truncated)
+    }
+    if ns > len(body) - r.at {
+        return Result::Err(StoreError::Corrupt)
+    }
+    for i in 0..ns {
+        var w: bytes = seq_new()
+        r_blob(body, &mut r, &mut w)
+        if r.bad {
+            return Result::Err(StoreError::Truncated)
+        }
+        let x = std::byte_map_put(&mut sw, &w, 1)
+    }
+    a.stopwords = sw
+    var ix = index_new(a)
+    ix.k1 = k1
+    ix.b = b
+    ix.default_and = dand
+    ix.max_expansions = maxe
+    let nf = r_int(body, &mut r, 250)
+    if r.bad {
+        return Result::Err(StoreError::Truncated)
+    }
+    for f in 0..nf {
+        var name: bytes = seq_new()
+        r_blob(body, &mut r, &mut name)
+        let boost = r_f64(body, &mut r)
+        let kw = r_flag(body, &mut r)
+        let sto = r_flag(body, &mut r)
+        if r.bad {
+            return Result::Err(StoreError::Truncated)
+        }
+        if !name_ok(&name) || field_index(&ix, &name) >= 0 || !(boost >= 0.0 && boost <= 1.0e300) {
+            return Result::Err(StoreError::Corrupt)
+        }
+        push(ix.fields, Field { name: name, boost: boost, keyword: kw, stored: sto })
+        push(ix.flen_total, 0)
+    }
+    let nd = r_int(body, &mut r, 2147483647)
+    if r.bad {
+        return Result::Err(StoreError::Truncated)
+    }
+    if nd > len(body) - r.at || ((nd as i64) + 1) * ((nf as i64) + 1) > 2000000000 {
+        return Result::Err(StoreError::Corrupt)
+    }
+    for d in 0..nd {
+        var id: bytes = seq_new()
+        r_blob(body, &mut r, &mut id)
+        let alive = r_flag(body, &mut r)
+        if r.bad {
+            return Result::Err(StoreError::Truncated)
+        }
+        if len(id) == 0 {
+            return Result::Err(StoreError::Corrupt)
+        }
+        if alive {
+            if std::map_index(&ix.ids, &id) >= 0 {
+                return Result::Err(StoreError::Corrupt)
+            }
+            let x = std::map_put(&mut ix.ids, &id, d)
+            ix.live = ix.live + 1
+        } else {
+            ix.dead = ix.dead + 1
+        }
+        push(ix.doc_ids, id)
+        push(ix.alive, alive)
+        for f in 0..nf {
+            let fl = r_int(body, &mut r, 2147483647)
+            push(ix.flen, fl)
+            if alive {
+                ix.flen_total[f] = ix.flen_total[f] + (fl as i64)
+            }
+            var s: bytes = seq_new()
+            if ix.fields[f].stored {
+                r_blob(body, &mut r, &mut s)
+            }
+            push(ix.stored, s)
+        }
+        let nk = r_int(body, &mut r, 2147483647)
+        if r.bad {
+            return Result::Err(StoreError::Truncated)
+        }
+        if nk > len(body) - r.at {
+            return Result::Err(StoreError::Corrupt)
+        }
+        for k in 0..nk {
+            push(ix.kw_terms, r_int(body, &mut r, 2147483647))
+        }
+        push(ix.kw_start, len(ix.kw_terms))
+        if r.bad {
+            return Result::Err(StoreError::Truncated)
+        }
+    }
+    let nt = r_int(body, &mut r, 2147483647)
+    if r.bad {
+        return Result::Err(StoreError::Truncated)
+    }
+    if nt > len(body) - r.at {
+        return Result::Err(StoreError::Corrupt)
+    }
+    var lastd: [i32] = seq_new()
+    for t in 0..nt {
+        var key: bytes = seq_new()
+        r_blob(body, &mut r, &mut key)
+        var p: bytes = seq_new()
+        r_blob(body, &mut r, &mut p)
+        if r.bad {
+            return Result::Err(StoreError::Truncated)
+        }
+        if len(key) == 0 || (key[0] as i32) >= nf {
+            return Result::Err(StoreError::Corrupt)
+        }
+        if std::map_index(&ix.dict, &key) >= 0 {
+            return Result::Err(StoreError::Corrupt)
+        }
+        clear_i32(&mut lastd)
+        let c = check_posts(&p, nd, &mut lastd)
+        if c < 0 {
+            return Result::Err(StoreError::Corrupt)
+        }
+        let x = std::map_put(&mut ix.dict, &key, t)
+        push(ix.posts, p)
+        push(ix.tlast, lastd[0])
+        push(ix.tdocs, c)
+    }
+    if r.at != len(body) {
+        return Result::Err(StoreError::Corrupt)
+    }
+    for k in 0..len(ix.kw_terms) {
+        let t = ix.kw_terms[k]
+        if t >= nt {
+            return Result::Err(StoreError::Corrupt)
+        }
+        let key = &ix.dict.keys[t]
+        if !ix.fields[key[0] as i32].keyword {
+            return Result::Err(StoreError::Corrupt)
+        }
+    }
+    return Result::Ok(ix)
+}
+
+fn io_err(e: fs::FsError) -> StoreError {
+    match e {
+        InteriorNul => { return StoreError::Io(22) }
+        Os(c) => { return StoreError::Io(c) }
+    }
+}
+
+/// Write the index to the file `path`, replacing it atomically: the data goes to `path` plus `.tmp` (removed first if it exists), is synced, then renamed over `path`.
+pub fn save(ix: &Index, path: &[u8]) -> Result<bool, StoreError> {
+    let data = save_bytes(ix)
+    var tmp = std::clone_bytes(path)
+    std::append_str(&mut tmp, ".tmp")
+    match fs::remove_bytes(&tmp) {
+        Ok(x) => { }
+        Err(e) => { }
+    }
+    match fs::create_file_bytes(&tmp) {
+        Ok(f) => {
+            let fd = fs::into_fd(f)
+            let ok = fs::write_all(fd, &data)
+            let s = fs::sync_fd(fd)
+            let c = fs::close_fd(fd)
+            if !ok || s != 0 || c != 0 {
+                let x = fs::remove_bytes(&tmp)
+                return Result::Err(StoreError::Io(5))
+            }
+        }
+        Err(e) => { return Result::Err(io_err(e)) }
+    }
+    let dest = std::clone_bytes(path)
+    match fs::rename_bytes(&tmp, &dest) {
+        Ok(x) => { }
+        Err(e) => {
+            let y = fs::remove_bytes(&tmp)
+            return Result::Err(io_err(e))
+        }
+    }
+    var dir: bytes = seq_new()
+    var slash = -1
+    for i in 0..len(path) {
+        if path[i] == '/' {
+            slash = i
+        }
+    }
+    if slash < 0 {
+        push(dir, '.')
+    } else if slash == 0 {
+        push(dir, '/')
+    } else {
+        std::append_byte_slice(&mut dir, path[0:slash])
+    }
+    match fs::sync_dir_bytes(&dir) {
+        Ok(x) => { }
+        Err(e) => { }
+    }
+    return Result::Ok(true)
+}
+
+/// Read an index written by `save`.
+pub fn load(path: &[u8]) -> Result<Index, StoreError> {
+    let pb = std::clone_bytes(path)
+    match fs::read_all_bytes(&pb) {
+        Ok(data) => { return load_bytes(&data) }
+        Err(e) => { return Result::Err(io_err(e)) }
+    }
+}
